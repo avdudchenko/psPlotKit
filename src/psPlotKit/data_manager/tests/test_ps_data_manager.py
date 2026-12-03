@@ -1,6 +1,7 @@
 import pytest
 import os
 import numpy as np
+import quantities as qs
 from psPlotKit.data_manager.ps_data_manager import PsDataManager
 from psPlotKit.data_manager.ps_data import PsData
 from psPlotKit.data_manager.ps_expression import ExpressionNode, ExpressionKeys
@@ -637,6 +638,75 @@ class TestExpressionNode:
         assert expr.op == "*"
         assert expr.left.value == -1
 
+    def test_min_max_build_tree(self):
+        a = ExpressionNode._key_node("a")
+        b = ExpressionNode._key_node("b")
+        c = ExpressionNode._key_node("c")
+        expr_list = ExpressionNode.min([a, b, c])
+        expr_args = ExpressionNode.max(a, b * 2, 5)
+        assert expr_list.op == "min"
+        assert [n.key for n in expr_list.args] == ["a", "b", "c"]
+        assert expr_list.required_keys == {"a", "b", "c"}
+        assert expr_args.op == "max"
+        assert expr_args.args[2].value == 5
+        assert expr_args.required_keys == {"a", "b"}
+        assert repr(expr_list) == "min(a, b, c)"
+
+    def test_min_max_empty_raises(self):
+        with pytest.raises(ValueError):
+            ExpressionNode.min([])
+
+    def test_min_max_evaluate(self):
+        class _Fake:
+            def __init__(self, data):
+                self.data_with_units = data
+
+        data = {
+            "a": _Fake(qs.Quantity([1.0, 5.0, np.nan], "m")),
+            "b": _Fake(qs.Quantity([200.0, 300.0, 400.0], "cm")),
+        }
+        a = ExpressionNode._key_node("a")
+        b = ExpressionNode._key_node("b")
+
+        result_min = ExpressionNode.min([a, b]).evaluate(data)
+        assert result_min.units == qs.m.units
+        np.testing.assert_allclose(result_min.magnitude, [1.0, 3.0, 4.0])
+
+        result_max = (ExpressionNode.max([a, b]) * 2).evaluate(data)
+        np.testing.assert_allclose(result_max.magnitude, [4.0, 10.0, 8.0])
+
+    def test_min_incompatible_units_raises(self):
+        class _Fake:
+            def __init__(self, data):
+                self.data_with_units = data
+
+        data = {
+            "a": _Fake(qs.Quantity([1.0], "m")),
+            "b": _Fake(qs.Quantity([1.0], "s")),
+        }
+        expr = ExpressionNode.min(
+            ExpressionNode._key_node("a"), ExpressionNode._key_node("b")
+        )
+        with pytest.raises(ValueError, match="min"):
+            expr.evaluate(data)
+
+    def test_builtin_max_gives_helpful_error(self):
+        ek = ExpressionKeys(["a", "b"])
+        with pytest.raises(TypeError, match=r"ek\.max"):
+            max([ek.a, ek.b])
+
+    def test_expression_keys_min_max_tuple_keys(self):
+        cycles = ["c1", "c2", "c3"]
+        ek = ExpressionKeys([(c, "RO feed side pressure") for c in cycles])
+        expr = ek.max([ek[c, "RO feed side pressure"] for c in cycles])
+        assert expr.required_keys == {(c, "RO feed side pressure") for c in cycles}
+
+    def test_expression_keys_min_max(self):
+        ek = ExpressionKeys(["a", "b"])
+        expr = ek.max([ek.a, ek.b])
+        assert expr.op == "max"
+        assert expr.required_keys == {"a", "b"}
+
 
 class TestEvaluateExpressions:
     def test_add_expression(self, data_manager):
@@ -670,6 +740,27 @@ class TestEvaluateExpressions:
 
         result_keys = [k for k in data_manager.keys() if "lcow_minus_lcow2" in str(k)]
         assert len(result_keys) > 0
+
+    def test_min_max_expression(self, data_manager):
+        """min/max over a list of keys should match numpy fmin/fmax."""
+        data_manager.register_data_key("LCOW", "LCOW")
+        data_manager.register_data_key("LCOW", "LCOW2")
+        ek = data_manager.get_expression_keys()
+        data_manager.register_expression(
+            ek.min([ek.LCOW, ek.LCOW2 * 2]), return_key="lcow_min"
+        )
+        data_manager.register_expression(
+            ek.max([ek.LCOW, ek.LCOW2 * 2]), return_key="lcow_max"
+        )
+        data_manager.load_data()
+
+        min_keys = [k for k in data_manager.keys() if "lcow_min" in str(k)]
+        assert len(min_keys) > 0
+        for k in min_keys:
+            lcow = data_manager[k[:-1] + ("LCOW",)].data
+            np.testing.assert_allclose(data_manager[k].data, lcow)
+            max_k = k[:-1] + ("lcow_max",)
+            np.testing.assert_allclose(data_manager[max_k].data, 2 * lcow)
 
     def test_multiply_expression(self, data_manager):
         """Multiplication expression should work."""

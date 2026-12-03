@@ -3,6 +3,7 @@ import csv
 import yaml
 import matplotlib
 import matplotlib.pyplot as plt
+import matplotlib.text
 import matplotlib.patheffects as PathEffects
 import matplotlib.patches as mpatches
 import numpy as np
@@ -35,6 +36,48 @@ import copy
 from matplotlib import cm
 
 _logger = define_logger(__name__, "FigureGenerator", level="INFO")
+
+
+class _SharedAxisLabel(matplotlib.text.Text):
+    """Figure-level axis label that follows a grid of subplots.
+
+    The position is recomputed on every draw from the current subplot layout,
+    so the label stays centered on the grid and clear of the tick labels even
+    after later layout changes (e.g. a shared legend adjusting the margins).
+    """
+
+    def __init__(self, axes, axis, pad, **kwargs):
+        super().__init__(**kwargs)
+        self._shared_axes = axes
+        self._shared_axis = axis
+        self._shared_pad = pad
+
+    def _update_shared_position(self, renderer):
+        figure = self.get_figure()
+        to_fig = figure.transFigure.inverted()
+        panels = [axis.get_position() for axis in self._shared_axes]
+        boxes = [
+            axis.get_tightbbox(renderer).transformed(to_fig)
+            for axis in self._shared_axes
+        ]
+        fig_width, fig_height = figure.get_size_inches()
+        if self._shared_axis == "x":
+            x = (min(p.x0 for p in panels) + max(p.x1 for p in panels)) / 2
+            y = min(b.y0 for b in boxes) - self._shared_pad / 72 / fig_height
+        else:
+            x = min(b.x0 for b in boxes) - self._shared_pad / 72 / fig_width
+            y = (min(p.y0 for p in panels) + max(p.y1 for p in panels)) / 2
+        self.set_transform(figure.transFigure)
+        self.set_position((x, y))
+
+    def get_window_extent(self, renderer=None, dpi=None):
+        if renderer is not None and self.get_figure() is not None:
+            self._update_shared_position(renderer)
+        return super().get_window_extent(renderer, dpi)
+
+    def draw(self, renderer):
+        self._update_shared_position(renderer)
+        super().draw(renderer)
 
 
 class PlotOptions:
@@ -2474,6 +2517,167 @@ class FigureGenerator:
                 self.get_axis(ax_idx).spines["right"].set_color(yaxiscolor)
             else:
                 self.get_axis(ax_idx).spines["left"].set_color(yaxiscolor)
+
+    def set_shared_axis(
+        self,
+        xlims=None,
+        ylims=None,
+        xlabel=None,
+        ylabel=None,
+        xticks=None,
+        yticks=None,
+        default_xticks=5,
+        default_yticks=5,
+        xlabelpad=None,
+        ylabelpad=None,
+        xlabelrotate=0,
+        ylabelrotate=90,
+        xscale=None,
+        yscale=None,
+        format_ticks=True,
+        xformat="fixed",
+        yformat="fixed",
+        set_aspect="auto",
+        xaxiscolor="black",
+        yaxiscolor="black",
+        label_size=None,
+        **kwargs,
+    ):
+        """Configure all subplots at once for a shared-axis layout.
+
+        Mirrors :meth:`set_axis`, but applies the same limits, ticks, scales,
+        and colors to every subplot, and draws a single figure-level x/y label
+        centered across the whole subplot grid instead of per-axis labels.
+        Intended for figures created with ``sharex`` and/or ``sharey``.
+
+        Args:
+            xlims: X-axis limits as (min, max), applied to all subplots.
+            ylims: Y-axis limits as (min, max), applied to all subplots.
+            xlabel: Shared x-axis label, centered below the subplot grid.
+            ylabel: Shared y-axis label, centered left of the subplot grid.
+            xticks: Explicit x-axis tick positions for all subplots.
+            yticks: Explicit y-axis tick positions for all subplots.
+            default_xticks: Number of auto-generated x ticks.
+            default_yticks: Number of auto-generated y ticks.
+            xlabelpad: Gap in points between the x tick labels and the shared
+                x label. Defaults to ``rcParams["axes.labelpad"]``.
+            ylabelpad: Gap in points between the y tick labels and the shared
+                y label. Defaults to ``rcParams["axes.labelpad"]``.
+            xlabelrotate: Rotation of the shared x label.
+            ylabelrotate: Rotation of the shared y label.
+            xscale: X-axis scale type (e.g., 'log').
+            yscale: Y-axis scale type (e.g., 'log').
+            format_ticks: If True, apply tick formatting for log scales.
+            xformat: X tick format type ('fixed', 'scalar', 'g', '10').
+            yformat: Y tick format type ('fixed', 'scalar', 'g', '10').
+            xaxiscolor: Color for x-axis elements and the shared x label.
+            yaxiscolor: Color for y-axis elements and the shared y label.
+            label_size: Font size of the shared labels. Defaults to
+                ``rcParams["axes.labelsize"]``.
+        """
+        if not self.sharex and not self.sharey:
+            _logger.warning(
+                "set_shared_axis called on a figure without sharex/sharey; "
+                "settings are still applied to every subplot"
+            )
+        n_axes = self.idx_totals[0] * self.idx_totals[1]
+        for ax_idx in range(n_axes):
+            self.set_axis(
+                xlims=xlims,
+                ylims=ylims,
+                xticks=xticks,
+                yticks=yticks,
+                default_xticks=default_xticks,
+                default_yticks=default_yticks,
+                ax_idx=ax_idx,
+                xscale=xscale,
+                yscale=yscale,
+                format_ticks=format_ticks,
+                xformat=xformat,
+                yformat=yformat,
+                set_aspect=set_aspect,
+                xaxiscolor=xaxiscolor,
+                yaxiscolor=yaxiscolor,
+                **kwargs,
+            )
+        if xlabel is None and ylabel is None:
+            return self
+
+        axes = list(self._iter_axes())[:n_axes]
+        if label_size is None:
+            label_size = plt.rcParams["axes.labelsize"]
+        if xlabelpad is None:
+            xlabelpad = plt.rcParams["axes.labelpad"]
+        if ylabelpad is None:
+            ylabelpad = plt.rcParams["axes.labelpad"]
+
+        # Per-axis labels would duplicate the shared label.
+        for axis in axes:
+            if xlabel is not None:
+                axis.set_xlabel("")
+            if ylabel is not None:
+                axis.set_ylabel("")
+
+        if xlabel is not None:
+            xlabel = self._resolve_auto_label(xlabel, "x")
+            if getattr(self, "_shared_xlabel", None) is not None:
+                self._shared_xlabel.remove()
+            self._shared_xlabel = _SharedAxisLabel(
+                axes,
+                "x",
+                xlabelpad,
+                text=xlabel,
+                ha="center",
+                va="top",
+                rotation=xlabelrotate,
+                color=xaxiscolor,
+                fontsize=label_size,
+            )
+            self.fig.add_artist(self._shared_xlabel)
+            if self.data_storage is not None:
+                self.data_storage.update_labels(xlabel=xlabel)
+        if ylabel is not None:
+            ylabel = self._resolve_auto_label(ylabel, "y")
+            if getattr(self, "_shared_ylabel", None) is not None:
+                self._shared_ylabel.remove()
+            self._shared_ylabel = _SharedAxisLabel(
+                axes,
+                "y",
+                ylabelpad,
+                text=ylabel,
+                ha="right",
+                va="center",
+                rotation=ylabelrotate,
+                color=yaxiscolor,
+                fontsize=label_size,
+            )
+            self.fig.add_artist(self._shared_ylabel)
+            if self.data_storage is not None:
+                self.data_storage.update_labels(ylabel=ylabel)
+        self._fit_shared_labels()
+        return self
+
+    def _fit_shared_labels(self, margin=0.01):
+        """Grow the bottom/left figure margins so shared labels stay on canvas."""
+        if self.fig.get_layout_engine() is not None:
+            return
+        self.fig.canvas.draw()
+        renderer = self.fig.canvas.get_renderer()
+        to_fig = self.fig.transFigure.inverted()
+        params = self.fig.subplotpars
+        bottom, left = params.bottom, params.left
+        xlabel = getattr(self, "_shared_xlabel", None)
+        if xlabel is not None:
+            y0 = xlabel.get_window_extent(renderer).transformed(to_fig).y0
+            if y0 < margin:
+                bottom += margin - y0
+        ylabel = getattr(self, "_shared_ylabel", None)
+        if ylabel is not None:
+            x0 = ylabel.get_window_extent(renderer).transformed(to_fig).x0
+            if x0 < margin:
+                left += margin - x0
+        if bottom != params.bottom or left != params.left:
+            self.fig.subplots_adjust(bottom=bottom, left=left)
 
     def add_colorbar(
         self, zlabel, zticks=None, zformat=1, zlabelpad=17, cbar=None, **kwargs

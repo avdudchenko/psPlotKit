@@ -476,6 +476,88 @@ class TestLabelPropagation:
 
 
 # ---------------------------------------------------------------------------
+# Shared axis
+# ---------------------------------------------------------------------------
+
+
+class TestSetSharedAxis:
+    def _make_grid(self):
+        fig = FigureGenerator(save_data=True)
+        fig.init_figure(nrows=2, ncols=2, sharex=True, sharey=True)
+        for i in range(4):
+            fig.plot_line([0, 10], [i, i + 5], label=f"S{i}", ax_idx=i)
+        return fig
+
+    def test_ticks_applied_to_all_axes(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 5, 10], yticks=[0, 4, 8])
+        for axis in fig._iter_axes():
+            assert list(axis.get_xticks()) == [0, 5, 10]
+            assert list(axis.get_yticks()) == [0, 4, 8]
+            assert axis.get_xlim() == (0, 10)
+            assert axis.get_ylim() == (0, 8)
+        fig.close()
+
+    def test_shared_labels_replace_axis_labels(self):
+        fig = self._make_grid()
+        fig.set_axis(ax_idx=2, xlabel="old x", ylabel="old y")
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y")
+        for axis in fig._iter_axes():
+            assert axis.get_xlabel() == ""
+            assert axis.get_ylabel() == ""
+        assert fig._shared_xlabel.get_text() == "X"
+        assert fig._shared_ylabel.get_text() == "Y"
+        assert fig.data_storage.xlabel == "X"
+        assert fig.data_storage.ylabel == "Y"
+
+        # Shared labels sit outside every panel and are centered on the grid.
+        fig.fig.canvas.draw()
+        panels = [axis.get_position() for axis in fig._iter_axes()]
+        x_pos, y_pos = fig._shared_xlabel.get_position()
+        assert y_pos < min(p.y0 for p in panels)
+        assert x_pos == pytest.approx(
+            (min(p.x0 for p in panels) + max(p.x1 for p in panels)) / 2
+        )
+        assert fig._shared_ylabel.get_position()[0] < min(p.x0 for p in panels)
+        fig.close()
+
+    def test_shared_labels_fit_on_canvas(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(
+            xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y", label_size=20
+        )
+        fig.fig.canvas.draw()
+        renderer = fig.fig.canvas.get_renderer()
+        to_fig = fig.fig.transFigure.inverted()
+        xbox = fig._shared_xlabel.get_window_extent(renderer).transformed(to_fig)
+        ybox = fig._shared_ylabel.get_window_extent(renderer).transformed(to_fig)
+        assert xbox.y0 >= 0
+        assert ybox.x0 >= 0
+        fig.close()
+
+    def test_shared_labels_follow_layout_changes(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y")
+        fig.fig.subplots_adjust(top=0.6)
+        fig.fig.canvas.draw()
+        panels = [axis.get_position() for axis in fig._iter_axes()]
+        assert fig._shared_ylabel.get_position()[1] == pytest.approx(
+            (min(p.y0 for p in panels) + max(p.y1 for p in panels)) / 2
+        )
+        fig.close()
+
+    def test_repeat_call_does_not_duplicate_labels(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="A", ylabel="B")
+        n_texts = len(fig.fig.artists)
+        fig.set_shared_axis(xlabel="C", ylabel="D")
+        assert len(fig.fig.artists) == n_texts
+        assert fig._shared_xlabel.get_text() == "C"
+        assert fig._shared_ylabel.get_text() == "D"
+        fig.close()
+
+
+# ---------------------------------------------------------------------------
 # Mixed: no storage set (backwards compat)
 # ---------------------------------------------------------------------------
 

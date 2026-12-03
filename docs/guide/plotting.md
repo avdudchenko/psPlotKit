@@ -141,6 +141,25 @@ fig.show()
 | `twinx` / `twiny` | False | Create twin axes |
 | `projection` | None | e.g., `"3d"` for 3D plots |
 
+### Shared Axes
+
+When subplots share axes, use `set_shared_axis` instead of calling `set_axis` on each panel. It takes the same arguments as `set_axis` (without `ax_idx`). It applies the limits, ticks, scales, and formats to every subplot, and draws one x label and one y label centered on the whole grid:
+
+```python
+fig.init_figure(nrows=2, ncols=3, sharex=True, sharey=True)
+for i in range(6):
+    fig.plot_line(x, y[i], ax_idx=i)
+
+fig.set_shared_axis(
+    xticks=[0, 5, 10],
+    yticks=[0, 30, 60],
+    xlabel="Recovery (%)",
+    ylabel="LCOW (USD/m$^3$)",
+)
+```
+
+`xlabelpad` / `ylabelpad` set the gap in points between the tick labels and the shared label, and `label_size` sets its font size. Each panel's own axis labels are cleared, and calling the method again replaces the shared labels instead of adding new ones. The bottom/left figure margins grow if needed so the labels fit on the canvas. The labels are repositioned on every draw, so they follow later layout changes (e.g. `add_shared_legend`).
+
 ### Color Maps
 
 ```python
