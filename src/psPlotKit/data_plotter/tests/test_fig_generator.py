@@ -3,6 +3,7 @@ import csv
 import numpy as np
 import pytest
 import matplotlib
+import matplotlib.colors
 
 matplotlib.use("Agg")  # non-interactive backend for CI
 
@@ -360,6 +361,201 @@ class TestLabelPropagation:
         assert fig.data_storage.ylabel == "Tick Y"
         fig.close()
 
+    def test_xticklabel_colors_applied_to_matching_labels(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(
+            xticklabels=["A", "B", "C"],
+            xticklabel_colors={"A": "red", "C": "blue"},
+        )
+        ax = fig.get_axis(0)
+        texts = ax.get_xticklabels()
+        assert texts[0].get_color() == "red"
+        assert texts[1].get_color() == "black"
+        assert texts[2].get_color() == "blue"
+        fig.close()
+
+    def test_yticklabel_colors_applied_to_matching_labels(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(
+            yticklabels=["X", "Y", "Z"],
+            yticklabel_colors={"X": "green", "Z": "orange"},
+        )
+        ax = fig.get_axis(0)
+        texts = ax.get_yticklabels()
+        assert texts[0].get_color() == "green"
+        assert texts[1].get_color() == "black"
+        assert texts[2].get_color() == "orange"
+        fig.close()
+
+    def test_xticklabel_colors_none_keeps_default(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(xticklabels=["A", "B"])
+        ax = fig.get_axis(0)
+        texts = ax.get_xticklabels()
+        assert texts[0].get_color() == "black"
+        fig.close()
+
+    def test_yticklabel_colors_none_keeps_default(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(yticklabels=["A", "B"])
+        ax = fig.get_axis(0)
+        texts = ax.get_yticklabels()
+        assert texts[0].get_color() == "black"
+        fig.close()
+
+    def test_yticklabel_colors_persist_after_set_axis_xlabel_only(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(
+            yticks=[0, 1, 2],
+            yticklabels=["A", "B", "C"],
+            yticklabel_colors={"A": "red", "C": "blue"},
+        )
+        fig.set_axis(xlabel="LCOW")
+
+        ax = fig.get_axis(0)
+        texts = ax.get_yticklabels()
+        assert texts[0].get_color() == "red"
+        assert texts[1].get_color() == "black"
+        assert texts[2].get_color() == "blue"
+        fig.close()
+
+    def test_xticklabel_colors_persist_after_set_axis_ylabel_only(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.set_axis_ticklabels(
+            xticklabels=["A", "B", "C"],
+            xticklabel_colors={"A": "red", "C": "blue"},
+        )
+        fig.set_axis(ylabel="Y Axis")
+
+        ax = fig.get_axis(0)
+        texts = ax.get_xticklabels()
+        assert texts[0].get_color() == "red"
+        assert texts[1].get_color() == "black"
+        assert texts[2].get_color() == "blue"
+        fig.close()
+
+    def test_yticklabel_colors_persist_with_shared_axes(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharex=True, sharey=True)
+
+        for i in range(4):
+            fig.plot_line([1, 2], [i + 1, i + 2], label=f"Series {i}", ax_idx=i)
+
+        fig.set_axis_ticklabels(
+            ax_idx=0,
+            yticks=[0, 1, 2],
+            yticklabels=["A", "B", "C"],
+            yticklabel_colors={"A": "red", "C": "blue"},
+        )
+        fig.set_axis(ax_idx=0, xlabel="LCOW")
+
+        ax = fig.get_axis(0)
+        texts = ax.get_yticklabels()
+        assert texts[0].get_color() == "red"
+        assert texts[1].get_color() == "black"
+        assert texts[2].get_color() == "blue"
+        fig.close()
+
+
+# ---------------------------------------------------------------------------
+# Shared axis
+# ---------------------------------------------------------------------------
+
+
+class TestSetSharedAxis:
+    def _make_grid(self):
+        fig = FigureGenerator(save_data=True)
+        fig.init_figure(nrows=2, ncols=2, sharex=True, sharey=True)
+        for i in range(4):
+            fig.plot_line([0, 10], [i, i + 5], label=f"S{i}", ax_idx=i)
+        return fig
+
+    def test_ticks_applied_to_all_axes(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 5, 10], yticks=[0, 4, 8])
+        for axis in fig._iter_axes():
+            assert list(axis.get_xticks()) == [0, 5, 10]
+            assert list(axis.get_yticks()) == [0, 4, 8]
+            assert axis.get_xlim() == (0, 10)
+            assert axis.get_ylim() == (0, 8)
+        fig.close()
+
+    def test_shared_labels_replace_axis_labels(self):
+        fig = self._make_grid()
+        fig.set_axis(ax_idx=2, xlabel="old x", ylabel="old y")
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y")
+        for axis in fig._iter_axes():
+            assert axis.get_xlabel() == ""
+            assert axis.get_ylabel() == ""
+        assert fig._shared_xlabel.get_text() == "X"
+        assert fig._shared_ylabel.get_text() == "Y"
+        assert fig.data_storage.xlabel == "X"
+        assert fig.data_storage.ylabel == "Y"
+
+        # Shared labels sit outside every panel and are centered on the grid.
+        fig.fig.canvas.draw()
+        panels = [axis.get_position() for axis in fig._iter_axes()]
+        x_pos, y_pos = fig._shared_xlabel.get_position()
+        assert y_pos < min(p.y0 for p in panels)
+        assert x_pos == pytest.approx(
+            (min(p.x0 for p in panels) + max(p.x1 for p in panels)) / 2
+        )
+        assert fig._shared_ylabel.get_position()[0] < min(p.x0 for p in panels)
+        fig.close()
+
+    def test_shared_labels_fit_on_canvas(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(
+            xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y", label_size=20
+        )
+        fig.fig.canvas.draw()
+        renderer = fig.fig.canvas.get_renderer()
+        to_fig = fig.fig.transFigure.inverted()
+        xbox = fig._shared_xlabel.get_window_extent(renderer).transformed(to_fig)
+        ybox = fig._shared_ylabel.get_window_extent(renderer).transformed(to_fig)
+        assert xbox.y0 >= 0
+        assert ybox.x0 >= 0
+        fig.close()
+
+    def test_shared_labels_follow_layout_changes(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="X", ylabel="Y")
+        fig.fig.subplots_adjust(top=0.6)
+        fig.fig.canvas.draw()
+        panels = [axis.get_position() for axis in fig._iter_axes()]
+        assert fig._shared_ylabel.get_position()[1] == pytest.approx(
+            (min(p.y0 for p in panels) + max(p.y1 for p in panels)) / 2
+        )
+        fig.close()
+
+    def test_repeat_call_does_not_duplicate_labels(self):
+        fig = self._make_grid()
+        fig.set_shared_axis(xticks=[0, 10], yticks=[0, 8], xlabel="A", ylabel="B")
+        n_texts = len(fig.fig.artists)
+        fig.set_shared_axis(xlabel="C", ylabel="D")
+        assert len(fig.fig.artists) == n_texts
+        assert fig._shared_xlabel.get_text() == "C"
+        assert fig._shared_ylabel.get_text() == "D"
+        fig.close()
+
 
 # ---------------------------------------------------------------------------
 # Mixed: no storage set (backwards compat)
@@ -687,6 +883,42 @@ class TestPlotOptionsManager:
         y2 = _make_psdata([1, 2, 1])
         # Should not raise
         fig.plot_area(xdata=x, ydata=y, y2data=y2, label="ps_area")
+        fig.close()
+
+    def test_plot_area_hatch_colors(self):
+        import matplotlib.colors as mcolors
+
+        fig = FigureGenerator()
+        fig.init_figure()
+        ax = fig.get_axis(0)
+        x = [0, 1, 2]
+
+        # Hatch follows edgecolor by default, not the fill color
+        fig.plot_area(
+            x, [1, 1, 1], y2data=[0, 0, 0], color="white", edgecolor="red", hatch="//"
+        )
+        area = ax.collections[0]
+        assert area.get_hatch() == "//"
+        assert mcolors.to_hex(area.get_facecolor()[0]) == "#ffffff"
+        if hasattr(area, "get_hatchcolor"):
+            assert mcolors.to_hex(area.get_hatchcolor()[0]) == "#ff0000"
+
+        # Explicit hatchcolor independent of edge and face colors
+        if hasattr(area, "get_hatchcolor"):
+            fig.plot_area(
+                x,
+                [2, 2, 2],
+                y2data=[1, 1, 1],
+                color="yellow",
+                edgecolor="black",
+                hatchcolor="blue",
+                hatch="xx",
+            )
+            area2 = ax.collections[2]
+            assert area2.get_hatch() == "xx"
+            assert mcolors.to_hex(area2.get_hatchcolor()[0]) == "#0000ff"
+            assert mcolors.to_hex(area2.get_edgecolor()[0]) == "#000000"
+            assert mcolors.to_hex(area2.get_facecolor()[0]) == "#ffff00"
         fig.close()
 
     def test_plot_cdf_with_psdata(self):
@@ -1092,6 +1324,91 @@ class TestPanelAndSharedLegend:
         assert len(fig.fig.legends) == 1
         fig.close()
 
+    def test_add_shared_legend_omits_labels_shown_in_subplot_legend(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=1)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=1)
+
+        fig.add_legend(ax_idx=0, loc="best")
+        legend = fig.add_shared_legend(loc="top")
+        labels = [text.get_text() for text in legend.get_texts()]
+
+        assert labels == ["C", "D"]
+        fig.close()
+
+    def test_add_shared_legend_keeps_subplot_labels_when_opted_out(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=1)
+
+        fig.add_legend(ax_idx=0, loc="best")
+        legend = fig.add_shared_legend(loc="top", exclude_subplot_labels=False)
+        labels = [text.get_text() for text in legend.get_texts()]
+
+        assert labels == ["A", "C"]
+        fig.close()
+
+    def test_add_legend_track_labels_false_leaves_shared_legend_intact(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=1)
+
+        fig.add_legend(ax_idx=0, loc="best", track_labels=False)
+        legend = fig.add_shared_legend(loc="top")
+        labels = [text.get_text() for text in legend.get_texts()]
+
+        assert labels == ["A", "C"]
+        fig.close()
+
+    def test_add_shared_legend_returns_none_when_all_labels_already_shown(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="A", ax_idx=1)
+
+        fig.add_legend(ax_idx=0, loc="best")
+
+        assert fig.add_shared_legend(loc="top") is None
+        assert len(fig.fig.legends) == 0
+        fig.close()
+
+    def test_clear_subplot_legend_labels_restores_shared_entries(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=1)
+
+        fig.add_legend(ax_idx=0, loc="best")
+        fig.clear_subplot_legend_labels()
+        legend = fig.add_shared_legend(loc="top")
+        labels = [text.get_text() for text in legend.get_texts()]
+
+        assert labels == ["A", "C"]
+        fig.close()
+
+    def test_add_shared_legend_unaffected_without_subplot_legend(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=1)
+
+        legend = fig.add_shared_legend(loc="top")
+        labels = [text.get_text() for text in legend.get_texts()]
+
+        assert labels == ["A", "C"]
+        fig.close()
+
     def test_add_shared_legend_right_location(self):
         fig = FigureGenerator()
         fig.init_figure(nrows=1, ncols=2)
@@ -1103,6 +1420,40 @@ class TestPanelAndSharedLegend:
         assert legend is not None
         assert len(legend.get_texts()) == 2
         fig.close()
+
+    def test_add_shared_legend_offset_shifts_position(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=1, ncols=2)
+
+        fig.plot_line([1, 2], [1, 2], label="L", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="R", ax_idx=1)
+
+        legend_default = fig.add_shared_legend(loc="top")
+        fig.fig.canvas.draw()
+        renderer = fig.fig.canvas.get_renderer()
+        default_bbox = legend_default.get_window_extent(renderer=renderer).transformed(
+            fig.fig.transFigure.inverted()
+        )
+        default_x = (default_bbox.x0 + default_bbox.x1) / 2
+        default_y = default_bbox.y0
+
+        fig2 = FigureGenerator()
+        fig2.init_figure(nrows=1, ncols=2)
+        fig2.plot_line([1, 2], [1, 2], label="L", ax_idx=0)
+        fig2.plot_line([1, 2], [2, 3], label="R", ax_idx=1)
+        legend_offset = fig2.add_shared_legend(loc="top", x_offset=0.1, y_offset=0.05)
+        fig2.fig.canvas.draw()
+        renderer2 = fig2.fig.canvas.get_renderer()
+        offset_bbox = legend_offset.get_window_extent(renderer=renderer2).transformed(
+            fig2.fig.transFigure.inverted()
+        )
+        offset_x = (offset_bbox.x0 + offset_bbox.x1) / 2
+        offset_y = offset_bbox.y0
+
+        assert offset_x > default_x
+        assert offset_y > default_y
+        fig.close()
+        fig2.close()
 
     def test_sharex_defaults_to_small_vertical_panel_gap(self):
         fig = FigureGenerator()
@@ -1177,4 +1528,425 @@ class TestPanelAndSharedLegend:
         right_axes_bbox = fig.get_axis(1).get_window_extent(renderer)
 
         assert not left_ylabel_bbox.overlaps(right_axes_bbox)
+        fig.close()
+
+    def test_sharex_only_bottom_row_gets_xlabel_set_axis(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharex=True)
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=2)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=3)
+
+        for ax_idx in range(4):
+            fig.set_axis(ax_idx=ax_idx, xlabel="X", ylabel="Y")
+
+        assert fig.get_axis(0).get_xlabel() == ""
+        assert fig.get_axis(1).get_xlabel() == ""
+        assert fig.get_axis(2).get_xlabel() == "X"
+        assert fig.get_axis(3).get_xlabel() == "X"
+        fig.close()
+
+    def test_sharey_only_leftmost_col_gets_ylabel_set_axis(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharey=True)
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=2)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=3)
+
+        for ax_idx in range(4):
+            fig.set_axis(ax_idx=ax_idx, xlabel="X", ylabel="Y")
+
+        assert fig.get_axis(0).get_ylabel() == "Y"
+        assert fig.get_axis(1).get_ylabel() == ""
+        assert fig.get_axis(2).get_ylabel() == "Y"
+        assert fig.get_axis(3).get_ylabel() == ""
+        fig.close()
+
+    def test_sharex_single_column_only_bottom_row_gets_xlabel(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+
+        for ax_idx in range(2):
+            fig.set_axis(ax_idx=ax_idx, xlabel="X", ylabel="Y")
+
+        assert fig.get_axis(0).get_xlabel() == ""
+        assert fig.get_axis(1).get_xlabel() == "X"
+        # y-axis is not shared, so every panel keeps its own y label
+        assert fig.get_axis(0).get_ylabel() == "Y"
+        assert fig.get_axis(1).get_ylabel() == "Y"
+        fig.close()
+
+    def test_sharey_single_row_only_leftmost_col_gets_ylabel(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=1, ncols=3, sharey=True)
+        for ax_idx in range(3):
+            fig.plot_line([1, 2], [1, 2], label="A", ax_idx=ax_idx)
+            fig.set_axis(ax_idx=ax_idx, xlabel="X", ylabel="Y")
+
+        assert fig.get_axis(0).get_ylabel() == "Y"
+        assert fig.get_axis(1).get_ylabel() == ""
+        assert fig.get_axis(2).get_ylabel() == ""
+        # x-axis is not shared, so every panel keeps its own x label
+        for ax_idx in range(3):
+            assert fig.get_axis(ax_idx).get_xlabel() == "X"
+        fig.close()
+
+    def test_sharex_single_column_ticklabels_only_bottom_row_gets_xlabel(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=3, ncols=1, sharex=True)
+        for ax_idx in range(3):
+            fig.plot_line([1, 2], [1, 2], label="A", ax_idx=ax_idx)
+            fig.set_axis_ticklabels(ax_idx=ax_idx, xlabel="X")
+
+        assert fig.get_axis(0).get_xlabel() == ""
+        assert fig.get_axis(1).get_xlabel() == ""
+        assert fig.get_axis(2).get_xlabel() == "X"
+        fig.close()
+
+    def test_sharex_label_suppression_by_axes_object(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+        assert fig._is_bottom_row(fig.get_axis(0)) is False
+        assert fig._is_bottom_row(fig.get_axis(1)) is True
+        fig.close()
+
+    def test_sharex_still_records_suppressed_label_for_csv(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=1, sharex=True)
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.set_axis(ax_idx=0, xlabel="Time", ylabel="Value")
+
+        # the label is hidden on the plot but still used as a CSV header
+        assert fig.get_axis(0).get_xlabel() == ""
+        assert fig.data_storage.xlabel == "Time"
+        fig.close()
+
+    def test_sharex_only_bottom_row_gets_xlabel_set_axis_ticklabels(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharex=True)
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=2)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=3)
+
+        for ax_idx in range(4):
+            fig.set_axis_ticklabels(ax_idx=ax_idx, xlabel="X", ylabel="Y")
+
+        assert fig.get_axis(0).get_xlabel() == ""
+        assert fig.get_axis(1).get_xlabel() == ""
+        assert fig.get_axis(2).get_xlabel() == "X"
+        assert fig.get_axis(3).get_xlabel() == "X"
+        fig.close()
+
+    def test_sharey_per_row_allows_independent_yticklabels(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharey=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=2)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=3)
+
+        fig.set_axis_ticklabels(
+            ax_idx=0,
+            yticks=[0, 1, 2],
+            yticklabels=["A", "B", "C"],
+        )
+        fig.set_axis_ticklabels(
+            ax_idx=2,
+            yticks=[0, 1, 2, 3],
+            yticklabels=["W", "X", "Y", "Z"],
+        )
+
+        ax0 = fig.get_axis(0)
+        ax2 = fig.get_axis(2)
+        assert [t.get_text() for t in ax0.get_yticklabels()] == ["A", "B", "C"]
+        assert [t.get_text() for t in ax2.get_yticklabels()] == ["W", "X", "Y", "Z"]
+        fig.close()
+
+    def test_sharex_per_column_allows_independent_xticklabels(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=2, ncols=2, sharex=True)
+
+        fig.plot_line([1, 2], [1, 2], label="A", ax_idx=0)
+        fig.plot_line([1, 2], [2, 3], label="B", ax_idx=1)
+        fig.plot_line([1, 2], [3, 4], label="C", ax_idx=2)
+        fig.plot_line([1, 2], [4, 5], label="D", ax_idx=3)
+
+        fig.set_axis_ticklabels(
+            ax_idx=0,
+            xticks=[0, 1],
+            xticklabels=["A", "B"],
+        )
+        fig.set_axis_ticklabels(
+            ax_idx=1,
+            xticks=[0, 1, 2],
+            xticklabels=["X", "Y", "Z"],
+        )
+
+        ax2 = fig.get_axis(2)
+        ax3 = fig.get_axis(3)
+        assert [t.get_text() for t in ax2.get_xticklabels()] == ["A", "B"]
+        assert [t.get_text() for t in ax3.get_xticklabels()] == ["X", "Y", "Z"]
+        fig.close()
+
+
+class TestAddPanelLabel:
+    def test_left_label_inside_axes(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        result = fig.add_panel_label("Figure A", position="left")
+        ax = fig.get_axis(0)
+        texts = ax.texts
+        assert len(texts) == 1
+        assert texts[0].get_text() == "Figure A"
+        assert result is fig
+        fig.close()
+
+    def test_right_label_inside_axes(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.add_panel_label("Figure B", position="right")
+        ax = fig.get_axis(0)
+        texts = ax.texts
+        assert len(texts) == 1
+        assert texts[0].get_text() == "Figure B"
+        fig.close()
+
+    def test_invalid_position_raises(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        with pytest.raises(
+            ValueError,
+            match="position must be 'left', 'right', 'above left', or 'above right'",
+        ):
+            fig.add_panel_label("X", position="center")
+        fig.close()
+
+    def test_default_fontsize_uses_label_size(self):
+        fig = FigureGenerator(label_size=14)
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+        fig.add_panel_label("A")
+        ax = fig.get_axis(0)
+        assert ax.texts[0].get_fontsize() == 14
+        fig.close()
+
+    def test_bold_weight_applied(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+        fig.add_panel_label("A", bold=True)
+        ax = fig.get_axis(0)
+        assert ax.texts[0].get_weight() == "bold"
+        fig.close()
+
+    def test_fluent_chaining(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        returned = fig.add_panel_label("A").add_panel_label("B", position="right")
+        assert returned is fig
+        ax = fig.get_axis(0)
+        assert len(ax.texts) == 2
+        fig.close()
+
+    def test_multi_panel_labeling(self):
+        fig = FigureGenerator()
+        fig.init_figure(nrows=1, ncols=2)
+        fig.plot_line([1, 2], [3, 4], label="L", ax_idx=0)
+        fig.plot_line([1, 2], [4, 5], label="R", ax_idx=1)
+
+        fig.add_panel_label("A", ax_idx=0, position="left")
+        fig.add_panel_label("B", ax_idx=1, position="left")
+
+        assert len(fig.get_axis(0).texts) == 1
+        assert len(fig.get_axis(1).texts) == 1
+        assert fig.get_axis(0).texts[0].get_text() == "A"
+        assert fig.get_axis(1).texts[0].get_text() == "B"
+        fig.close()
+
+    def test_above_left_places_text_above_axes(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.add_panel_label("Figure A", position="above left", y_pad=0.03)
+        ax = fig.get_axis(0)
+        text = ax.texts[0]
+        assert text.get_text() == "Figure A"
+        assert text.get_ha() == "left"
+        assert text.get_va() == "bottom"
+        fig.close()
+
+    def test_above_right_places_text_above_axes(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        fig.plot_line([1, 2], [3, 4], label="L")
+
+        fig.add_panel_label("Figure B", position="above right", y_pad=0.03)
+        ax = fig.get_axis(0)
+        text = ax.texts[0]
+        assert text.get_text() == "Figure B"
+        assert text.get_ha() == "right"
+        assert text.get_va() == "bottom"
+        fig.close()
+
+
+class TestOutlineRegion:
+    def test_outline_region_creates_contour(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([0, 0, 0, 0, 1, 0, 0, 0, 0])
+        cs = fig.outline_region(region_x, region_y, region_z)
+
+        ax = fig.get_axis(0)
+        assert cs is not None
+        fig.close()
+
+    def test_outline_region_with_none_values(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([None, None, None, None, 1, None, None, None, None])
+        cs = fig.outline_region(region_x, region_y, region_z)
+
+        ax = fig.get_axis(0)
+        assert cs is not None
+        fig.close()
+
+    def test_outline_region_fill_and_hatch(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([0, 0, 0, 0, 1, 0, 0, 0, 0])
+        fig.outline_region(
+            region_x, region_y, region_z, fill=True, hatch="//", color="red"
+        )
+
+        ax = fig.get_axis(0)
+        assert len(ax.collections) >= 1
+        fig.close()
+
+    def test_outline_region_hatch_without_fill(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([0, 0, 0, 0, 1, 0, 0, 0, 0])
+        fig.outline_region(
+            region_x, region_y, region_z, fill=False, hatch="//", color="blue"
+        )
+
+        ax = fig.get_axis(0)
+        assert len(ax.collections) >= 1
+        fig.close()
+
+    def test_outline_region_hatch_matches_outline_color(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([0, 0, 0, 0, 1, 0, 0, 0, 0])
+        fig.outline_region(
+            region_x, region_y, region_z, fill=False, hatch="//", color="green"
+        )
+
+        ax = fig.get_axis(0)
+        edgecolors = [
+            c.get_edgecolor() for c in ax.collections if len(c.get_edgecolor()) > 0
+        ]
+        assert len(edgecolors) > 0
+        assert np.allclose(edgecolors[0][0][:3], matplotlib.colors.to_rgb("green"))
+        fig.close()
+
+    def test_outline_region_label_adds_legend_proxy(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        fig.outline_region(
+            np.array([0, 1, 2, 0, 1, 2, 0, 1, 2]),
+            np.array([0, 0, 0, 1, 1, 1, 2, 2, 2]),
+            np.array([0, 0, 0, 0, 1, 0, 0, 0, 0]),
+            label="Region A",
+        )
+        assert len(fig._legend_proxies) == 1
+        assert fig._legend_proxies[0].get_label() == "Region A"
+        fig.close()
+
+    def test_outline_region_custom_color_and_linewidth(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        cs = fig.outline_region(
+            np.array([0, 1, 2, 0, 1, 2, 0, 1, 2]),
+            np.array([0, 0, 0, 1, 1, 1, 2, 2, 2]),
+            np.array([0, 0, 0, 0, 1, 0, 0, 0, 0]),
+            color="red",
+            linewidth=3,
+        )
+        assert cs is not None
+        fig.close()
+
+    def test_outline_region_hatch_skipped_when_coordinates_have_nan(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        base_x = np.array([0, 1, 2, 0, 1, 2, 0, 1, 2])
+        base_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        base_z = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        fig.plot_map(xdata=base_x, ydata=base_y, zdata=base_z)
+
+        region_x = np.array([0, 1, np.nan, 0, 1, 2, 0, 1, 2])
+        region_y = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2])
+        region_z = np.array([0, 0, 0, 0, 1, 0, 0, 0, 0])
+        fig.outline_region(
+            region_x, region_y, region_z, fill=False, hatch="//", color="green"
+        )
+
+        ax = fig.get_axis(0)
+        assert len(ax.collections) >= 1
         fig.close()

@@ -103,6 +103,24 @@ negated   = -ek.LCOW
 with_const = ek.recovery + 0.05
 ```
 
+#### Element-wise min / max
+
+Use `ek.min` / `ek.max` (or `ExpressionNode.min` / `ExpressionNode.max`) to
+reduce several expressions point-by-point.  Pass a list or positional args:
+
+```python
+peak_pressure = ek.max([ek[cycle, "RO feed side pressure"] for cycle in cycles])
+best_lcow     = ek.min(ek.LCOW_a, ek.LCOW_b, ek.LCOW_c + 0.05)
+```
+
+- All operands with units are converted to the units of the first one, so
+  incompatible units raise an error.
+- NaN values (e.g. infeasible points) are skipped (`np.fmin` / `np.fmax`). The
+  result is NaN only where every operand is NaN.
+- Python's built-in `min()` / `max()` **do not work** on expressions. They
+  can only return one of their inputs, and they raise a `TypeError` that points
+  you to `ek.min` / `ek.max`.
+
 ### 4. Register the Expression
 
 ```python
