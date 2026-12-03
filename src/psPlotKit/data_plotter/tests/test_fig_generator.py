@@ -885,6 +885,42 @@ class TestPlotOptionsManager:
         fig.plot_area(xdata=x, ydata=y, y2data=y2, label="ps_area")
         fig.close()
 
+    def test_plot_area_hatch_colors(self):
+        import matplotlib.colors as mcolors
+
+        fig = FigureGenerator()
+        fig.init_figure()
+        ax = fig.get_axis(0)
+        x = [0, 1, 2]
+
+        # Hatch follows edgecolor by default, not the fill color
+        fig.plot_area(
+            x, [1, 1, 1], y2data=[0, 0, 0], color="white", edgecolor="red", hatch="//"
+        )
+        area = ax.collections[0]
+        assert area.get_hatch() == "//"
+        assert mcolors.to_hex(area.get_facecolor()[0]) == "#ffffff"
+        if hasattr(area, "get_hatchcolor"):
+            assert mcolors.to_hex(area.get_hatchcolor()[0]) == "#ff0000"
+
+        # Explicit hatchcolor independent of edge and face colors
+        if hasattr(area, "get_hatchcolor"):
+            fig.plot_area(
+                x,
+                [2, 2, 2],
+                y2data=[1, 1, 1],
+                color="yellow",
+                edgecolor="black",
+                hatchcolor="blue",
+                hatch="xx",
+            )
+            area2 = ax.collections[2]
+            assert area2.get_hatch() == "xx"
+            assert mcolors.to_hex(area2.get_hatchcolor()[0]) == "#0000ff"
+            assert mcolors.to_hex(area2.get_edgecolor()[0]) == "#000000"
+            assert mcolors.to_hex(area2.get_facecolor()[0]) == "#ffff00"
+        fig.close()
+
     def test_plot_cdf_with_psdata(self):
         fig = FigureGenerator()
         fig.init_figure()

@@ -850,6 +850,7 @@ class FigureGenerator:
         linewidth=1,
         label=None,
         hatch=None,
+        hatchcolor=None,
         clip_on=True,
         save_label=None,
         alpha=1,
@@ -867,6 +868,9 @@ class FigureGenerator:
             ax_idx: Axis index to plot on.
             label: Legend label.
             save_label: Key for storing plotted data; defaults to label.
+            hatch: Hatch pattern string (e.g. ``"//"``, ``"xx"``, ``".."``).
+            hatchcolor: Color of the hatch lines. If None, the hatch uses
+                ``edgecolor`` (matplotlib default behavior).
             alpha: Fill transparency (0-1).
         """
         self._capture_psdata_label(xdata, "x")
@@ -880,31 +884,40 @@ class FigureGenerator:
             self.get_color(ax_idx, 1)
         elif isinstance(color, int):
             color = self.colorMaps[self.colormaps][color]
+        # Use facecolor (not color) so the hatch is not drawn in the fill
+        # color; matplotlib>=3.10 derives hatchcolor from ``color``.
+        hatch_kwargs = {}
+        if hatchcolor is not None:
+            hatch_kwargs["hatchcolor"] = hatchcolor
+        # Preserve legacy behavior: no edgecolor means edge matches fill.
+        area_edgecolor = color if edgecolor is None else edgecolor
         if y2data is not None:
             self.get_axis(ax_idx).fill_between(
                 xdata,
                 ydata,
                 y2=y2data,
-                color=color,
-                edgecolor=edgecolor,
+                facecolor=color,
+                edgecolor=area_edgecolor,
                 hatch=hatch,
                 linewidth=linewidth,
                 zorder=zorder,
                 clip_on=clip_on,
                 alpha=alpha,
+                **hatch_kwargs,
             )
         if x2data is not None:
             self.get_axis(ax_idx).fill_betweenx(
                 ydata,
                 xdata,
                 x2=x2data,
-                color=color,
-                edgecolor=edgecolor,
+                facecolor=color,
+                edgecolor=area_edgecolor,
                 hatch=hatch,
                 linewidth=linewidth,
                 zorder=zorder,
                 clip_on=clip_on,
                 alpha=alpha,
+                **hatch_kwargs,
             )
         if edgecolor is None:
             edgecolor = "black"
@@ -912,7 +925,7 @@ class FigureGenerator:
             [],
             [],
             y2=0,
-            color=color,
+            facecolor=color,
             edgecolor=edgecolor,
             hatch=hatch,
             linewidth=1,
@@ -920,6 +933,7 @@ class FigureGenerator:
             zorder=zorder,
             clip_on=clip_on,
             alpha=alpha,
+            **hatch_kwargs,
         )
 
     def plot_line(
