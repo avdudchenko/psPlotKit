@@ -286,7 +286,7 @@ class PsDataExporter:
             return data_items
 
         reordered = []
-        first_item = None
+        first_items = []
         for item in data_items:
             data_key = item[0]
             # For tuple keys, also check flattened version for matching
@@ -296,12 +296,13 @@ class PsDataExporter:
             if data_key == self.first_key or (
                 isinstance(key_to_check, tuple) and self.first_key in key_to_check
             ):
-                first_item = item
+                # keep every match (in original order), not just the last
+                first_items.append(item)
             else:
                 reordered.append(item)
 
-        if first_item:
-            reordered.insert(0, first_item)
+        if first_items:
+            reordered = first_items + reordered
             _logger.info("Placed '{}' as first column".format(self.first_key))
         else:
             _logger.warning(
@@ -471,7 +472,8 @@ class PsDataExporter:
         list[list]
             Row-major list of values.
         """
-        arrays = [ps_data.data for _, ps_data in data_items]
+        # 0-d (scalar) data is exported as a single-row column
+        arrays = [np.atleast_1d(ps_data.data) for _, ps_data in data_items]
         max_len = max((len(a) for a in arrays), default=0)
 
         rows = []
@@ -616,17 +618,3 @@ class PsDataExporter:
             "Export complete, {} CSV files saved to: {}".format(len(written), folder)
         )
         return written
-
-
-class psDataExporter(PsDataExporter):
-    """Deprecated alias — use :class:`PsDataExporter` instead."""
-
-    def __init__(self, *args, **kwargs):
-        import warnings
-
-        warnings.warn(
-            "psDataExporter is deprecated; use PsDataExporter instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        super().__init__(*args, **kwargs)

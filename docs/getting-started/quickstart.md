@@ -19,7 +19,8 @@ dm.register_data_key(
     assign_units="USD/m**2",
 )
 
-# Load imports data, checks keys, and evaluates expressions
+# Load imports data, checks that every key was found (raises KeyError with
+# suggestions otherwise), and evaluates expressions
 dm.load_data()
 ```
 
@@ -80,15 +81,24 @@ dm.load_data()
 ## 5. Plot
 
 ```python
-from psPlotKit.data_plotter.ps_line_plotter import linePlotter
+from psPlotKit.data_plotter.ps_line_plotter import LinePlotter
 
 # Select data for plotting
 dm.select_data(["LCOW", "recovery"])
 selected = dm.get_selected_data()
 
-# Create and show a line plot
-lp = linePlotter(selected)
+# Plot, then finish the figure (axes, legend, save if save_name is set, show, close)
+lp = LinePlotter(selected, save_name="lcow_vs_recovery")
 lp.plot_line(xdata="recovery", ydata="LCOW")
+```
+
+To add to the figure before it is finished, pass `generate_plot=False`, draw on
+`lp.fig` (a `FigureGenerator`), then call `lp.generate_figure()`:
+
+```python
+lp = LinePlotter(selected, show_fig=False, save_name="annotated")
+lp.plot_line(xdata="recovery", ydata="LCOW", generate_plot=False)
+lp.fig.plot_line(xdata=[50, 90], ydata=[0.5, 0.5], color="black", ls="--", label="target")
 lp.generate_figure()
 ```
 

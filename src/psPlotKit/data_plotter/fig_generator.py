@@ -346,6 +346,7 @@ class FigureGenerator:
         self.label_size = label_size
         self.colormaps = colormap
         self.map_mode = False
+        self._map_axes = set()  # axes holding a map (line overlays remap)
         self.contour_mode = False
         self.box_mode = False
         self.map_x_width = None
@@ -357,6 +358,7 @@ class FigureGenerator:
         self.file_name = file_name
         self.figure_description = figure_description
         self.twinx, self.twiny = False, False
+        self._twin_axes = {}
         self._auto_labels = {"x": None, "y": None, "z": None}
         self._custom_xticklabels = {}
         self._custom_yticklabels = {}
@@ -438,7 +440,9 @@ class FigureGenerator:
             Colors and ScalarMappable tuple if return_map, else the colormap object.
         """
         map_object = matplotlib.colormaps.get_cmap(map_name)
-        colors = map_object(list(range(num_samples)))
+        # sample evenly across the whole colormap (integer inputs would index
+        # the first few LUT entries only)
+        colors = map_object(np.linspace(0, 1, num_samples))
         self.colorMaps[map_name] = colors
         self.colormaps = map_name
         if return_map:
@@ -483,8 +487,11 @@ class FigureGenerator:
             panel_size: Optional (width, height) in inches for each panel.
                 If set, overall figure size becomes
                 ``(panel_width * ncols, panel_height * nrows)``.
-            twinx: If True, create a twin x-axis.
-            twiny: If True, create a twin y-axis.
+            twinx: If True, add a second y-axis on the right that shares the
+                x-axis (matplotlib ``ax.twinx()``). It is ``ax_idx=1``.
+            twiny: If True, add a second x-axis on top that shares the
+                y-axis (matplotlib ``ax.twiny()``). It is ``ax_idx=1``, or
+                ``ax_idx=2`` when ``twinx`` is also set.
             grid: If set, overrides ncols and enables shared y-axis.
             subplot_adjust: Horizontal spacing between subplots.
             wspace: Width space between subplots.
@@ -529,20 +536,37 @@ class FigureGenerator:
         self.idx_totals = (nrows, ncols)
         self.sharex = sharex
         self.sharey = sharey
+        # reset per-figure state so re-initialising (e.g. 2x2 then 1x1) works
+        self.twinx, self.twiny = False, False
+        self.map_mode = False
+        self._map_axes = set()
         if nrows == 1 and ncols == 1:
             self.ax = [self.ax]
+            self.current_color_index = [0]
         elif nrows > 1 and ncols > 1:
             self.current_color_index = np.zeros((nrows, ncols))
         else:
-            self.current_color_index = []
-            for ax in self.ax:
-                self.current_color_index.append(0)
-        if twinx:
-            self.ax = [self.ax[0], self.ax[0].twiny()]
-            self.twinx = True
-        if twiny:
-            self.ax = [self.ax[0], self.ax[0].twinx()]
-            self.twiny = True
+            self.current_color_index = [0 for _ in self.ax]
+        # Same naming as matplotlib: twinx shares x and adds a y-axis on the
+        # right, twiny shares y and adds an x-axis on top. Twin axes are
+        # appended after the base axis in that order.
+        self._twin_axes = {}
+        if twinx or twiny:
+            if nrows * ncols != 1:
+                raise ValueError(
+                    "twinx/twiny are only supported for single-panel figures"
+                )
+            base_ax = self.ax[0]
+            self.ax = [base_ax]
+            if twinx:
+                self.ax.append(base_ax.twinx())
+                self._twin_axes[len(self.ax) - 1] = "twinx"
+                self.twinx = True
+            if twiny:
+                self.ax.append(base_ax.twiny())
+                self._twin_axes[len(self.ax) - 1] = "twiny"
+                self.twiny = True
+            self.current_color_index = [0 for _ in self.ax]
 
         # Default subplot spacing policy:
         # - shared axes: keep panels close.
@@ -986,7 +1010,8 @@ class FigureGenerator:
             sort_idx = np.argsort(xdata)
             xdata = np.array(xdata)[sort_idx]
             ydata = np.array(ydata)[sort_idx]
-        if self.map_mode:
+        # only remap lines drawn on an axis that holds a map
+        if self.map_mode and self._normalize_ax_idx(ax_idx) in self._map_axes:
             try:
                 xdata = self.map_func_x(xdata)
                 ydata = self.map_func_y(ydata)
@@ -1006,6 +1031,16 @@ class FigureGenerator:
                 zorder=zorder,
                 markersize=markersize,
             )
+            if marker_dict is None:
+                # default: one marker style per unique overlay value
+                default_markers = ["o", "s", "^", "D", "v", "P", "X", "*", "<", ">"]
+                unique_values = np.unique(
+                    np.asarray(marker_overlay)[np.isfinite(marker_overlay)]
+                )
+                marker_dict = {
+                    value: default_markers[i % len(default_markers)]
+                    for i, value in enumerate(unique_values)
+                }
             for i, (value, marker) in enumerate(marker_dict.items()):
                 plot_range = np.where(marker_overlay == value)[0]
 
@@ -1048,7 +1083,7 @@ class FigureGenerator:
             if self.data_storage is not None and isinstance(
                 self.data_storage, LineDataStorage
             ):
-                self.data_storage.register_data(save_label, xdata, ydata)
+                self.data_storage.register_data(save_label, xdata, ydata, ax_idx=ax_idx)
 
     def plot_scatter(
         self,
@@ -1098,6 +1133,7 @@ class FigureGenerator:
         xdata = self._unwrap_psdata(xdata)
         ydata = self._unwrap_psdata(ydata)
         zdata = self._unwrap_psdata(zdata)
+        cmap = self.colorMaps["color_map"]
         if self.projection == None:
             if zdata is None:
                 if color is None:
@@ -1105,15 +1141,17 @@ class FigureGenerator:
                     self.get_color(ax_idx, 1)
             else:
                 if digitize_levels is not None:
-                    zdata = self.digitize_map(zdata, digitize_levels)
-
+                    zdata, vmin, vmax = self.digitize_map(zdata, digitize_levels, None)
+                    cmap = self.digitized_cmap
+                else:
+                    self.digitized = False
                 color = zdata
 
             self.colorFig = self.get_axis(ax_idx).scatter(
                 xdata,
                 ydata,
                 c=color,
-                cmap=self.colorMaps["color_map"],
+                cmap=cmap,
                 label=label,
                 s=marker_size,
                 ls=ls,
@@ -1205,7 +1243,7 @@ class FigureGenerator:
             if self.data_storage is not None and isinstance(
                 self.data_storage, LineDataStorage
             ):
-                self.data_storage.register_data(save_label, xdata, ydata)
+                self.data_storage.register_data(save_label, xdata, ydata, ax_idx=ax_idx)
 
     def plot_errorbar(
         self,
@@ -1240,6 +1278,7 @@ class FigureGenerator:
             label: Legend label.
             marker: Marker style.
             markersize: Marker size in points.
+            vmin, vmax: Unused; accepted for backwards compatibility.
             ecolor: Error bar color.
             elinewidth: Error bar line width.
             capsize: Error bar cap size.
@@ -1272,8 +1311,6 @@ class FigureGenerator:
             capsize=capsize,
             capthick=capthick,
             ls=ls,
-            vmin=vmin,
-            vmax=vmax,
             zorder=zorder,
         )
 
@@ -1285,7 +1322,7 @@ class FigureGenerator:
                 self.data_storage, ErrorBarDataStorage
             ):
                 self.data_storage.register_data(
-                    save_label, xdata, ydata, xerr=xerr, yerr=yerr
+                    save_label, xdata, ydata, xerr=xerr, yerr=yerr, ax_idx=ax_idx
                 )
 
     def plot_cdf(
@@ -1347,7 +1384,15 @@ class FigureGenerator:
             if norm:
                 norm_sum = np.max(counts)
                 counts = counts / norm_sum
-            self.plot_line(binedges[1:], counts, color=color, label=label)
+            self.plot_line(
+                binedges[1:],
+                counts,
+                color=color,
+                label=label,
+                ls=ls,
+                lw=lw,
+                ax_idx=ax_idx,
+            )
         else:
             self.get_axis(ax_idx).hist(
                 data,
@@ -1398,7 +1443,7 @@ class FigureGenerator:
         self.get_axis(ax_idx).boxplot(
             data,
             positions=[position],
-            vert=vertical,
+            orientation="vertical" if vertical else "horizontal",
             whis=whiskers,
             showfliers=showfliers,
             patch_artist=True,
@@ -1407,10 +1452,21 @@ class FigureGenerator:
             boxprops=dict(facecolor=color, hatch=hatch, color="black"),
         )
         if label is not None:
-            self.plot_bar([0], [0], color=color, hatch=hatch, label=label)
+            # Legend proxy on the same axis.  add_artist() does not affect the
+            # data limits, and nothing is logged to the data storage.
+            proxy = mpatches.Rectangle(
+                (0, 0),
+                0,
+                0,
+                facecolor=color,
+                edgecolor="black",
+                hatch=hatch,
+                label=label,
+            )
+            self.get_axis(ax_idx).add_artist(proxy)
 
         if log_data:
-            self.percentiles = np.percentile(
+            self.percentiles = np.nanpercentile(
                 data, [whiskers[0], 25, 50, 75, whiskers[1]]
             )
             self._init_data_storage(BoxDataStorage)
@@ -1545,9 +1601,7 @@ class FigureGenerator:
         y = np.array(range(input_map.shape[0]))
 
         xx, yy = np.array(np.meshgrid(x, y))
-        return ax.contour(
-            xx, yy, input_map, levels, colors=colors, norm=norm, zlevel=12
-        )
+        return ax.contour(xx, yy, input_map, levels, colors=colors, norm=norm)
 
     def plot_linear_contours(self, ax, input_map, x, y, levels, upscale):
         """Plot contour lines using linear polynomial fits.
@@ -1631,43 +1685,41 @@ class FigureGenerator:
         return cs
 
     def digitize_map(self, map_data, levels, colors, eps=1e-8):
-        """Discretize map data into level bins and assign colormap colors.
+        """Discretize data into level bins and build a matching colormap.
+
+        Bin ``i`` holds values in ``[levels[i], levels[i + 1])``; the last
+        bin also includes ``levels[-1]``.  Values below ``levels[0]`` or
+        above ``levels[-1]`` are placed in the first/last bin, and NaN
+        values are preserved.
+
+        The discrete colormap is stored on ``self.digitized_cmap`` (the
+        figure's ``colorMaps["color_map"]`` is not modified) and
+        ``self.digitized`` is set so :meth:`add_colorbar` places ticks at
+        the bin edges.
 
         Args:
             map_data: Data array to digitize.
-            levels: Bin boundary values.
-            colors: Colors for each bin; auto-generated from colormap if None.
+            levels: Bin boundary values (``n + 1`` values for ``n`` bins).
+            colors: Colors for each bin; sampled from the current colormap
+                if None.
+            eps: Unused; kept for backwards compatibility.
 
         Returns:
-            Tuple of (vmin, vmax) for the digitized data range.
+            Tuple of (indexed_data, vmin, vmax) where indexed_data holds the
+            bin index of each value and (vmin, vmax) = (0, n).
         """
-        indexed_map_data = np.copy(map_data)
-        for i, lu in enumerate(levels[1:]):
-            lb, ub = levels[i], levels[i + 1]
-            average_level = i
-            if len(map_data.shape) == 1:
-                idx = np.where((map_data < ub) & (map_data > (lb + eps)))[0]
-                indexed_map_data[idx] = average_level
-            else:
-                for j, m in enumerate(map_data):
-                    idx = np.where((m < ub) & (m > (lb + eps)))[0]
-                    indexed_map_data[j][idx] = average_level
-        # # print(indexed_map_data)
-        # assert False
+        map_data = np.asarray(map_data, dtype=float)
+        n_bins = len(levels) - 1
+        indexed_map_data = np.digitize(map_data, levels[1:-1]).astype(float)
+        indexed_map_data[np.isnan(map_data)] = np.nan
         if colors is None:
-            _colors = []
-            for l, _ in enumerate(levels[1:]):
-                _colors.append(
-                    matplotlib.colormaps.get_cmap(self.colorMaps["color_map"])(
-                        l / (len(levels) - 1)
-                    )
-                )
+            base_cmap = matplotlib.colormaps.get_cmap(self.colorMaps["color_map"])
+            _colors = [base_cmap(l / n_bins) for l in range(n_bins)]
         else:
             _colors = colors
-        self.colorMaps["color_map"] = ListedColormap(_colors)
-
+        self.digitized_cmap = ListedColormap(_colors)
         self.digitized = True
-        return indexed_map_data, 0, i + 1
+        return indexed_map_data, 0, n_bins
 
     def plot_map(
         self,
@@ -1727,6 +1779,7 @@ class FigureGenerator:
         zdata = self._unwrap_psdata(zdata)
         zoverlay = self._unwrap_psdata(zoverlay)
         self.map_mode = True
+        self._map_axes.add(self._normalize_ax_idx(ax_idx))
         datax, datay = None, None
         if build_map:
             map_data, datax, datay = self.build_map_data(
@@ -1759,10 +1812,14 @@ class FigureGenerator:
         if vmin is None and vmax is None:
             vmin = np.nanmin(map_data)
             vmax = np.nanmax(map_data)
+        cmap = self.colorMaps["color_map"]
         if digitize_levels is not None:
             map_data, vmin, vmax = self.digitize_map(
                 map_data, digitize_levels, digitize_colors
             )
+            cmap = self.digitized_cmap
+        else:
+            self.digitized = False
 
         if zscale == "log":
             norm = LogNorm(vmin=vmin, vmax=vmax)
@@ -1776,18 +1833,25 @@ class FigureGenerator:
             map_data,
             vmin=vmin,
             vmax=vmax,
-            cmap=self.colorMaps["color_map"],
+            cmap=cmap,
             aspect=aspect,
             origin="upper",
             norm=norm,
         )
         if text and map_data.size < 200:
+            # normalise through the image's own norm so log scales and
+            # partially specified limits work
+            img_norm = self.colorFig.norm
             for r, row in enumerate(map_data):
                 for c, value in enumerate(row):
-                    if value < ((vmax - vmin) / 2 + vmin):
-                        text_color = "white"
+                    if text_color == "auto":
+                        try:
+                            frac = float(img_norm(value))
+                        except (ValueError, TypeError):
+                            frac = np.nan
+                        cell_text_color = "white" if frac < 0.5 else "black"
                     else:
-                        text_color = "black"
+                        cell_text_color = text_color
                     if str(value) != "nan":
                         if sig_figs_text == "auto":
                             if abs(value) >= 10:
@@ -1804,14 +1868,16 @@ class FigureGenerator:
                             self.format_value(value, sig_figs),
                             ha="center",
                             va="center",
-                            color=text_color,
+                            color=cell_text_color,
                             fontsize=textfontsize,
                         )
         self._init_data_storage(MapDataStorage)
         if self.data_storage is not None and isinstance(
             self.data_storage, MapDataStorage
         ):
-            self.data_storage.register_data(datax, datay, map_data)
+            self.data_storage.register_data(
+                datax, datay, map_data, label=label, ax_idx=ax_idx
+            )
 
     def outline_region(
         self,
@@ -2286,36 +2352,48 @@ class FigureGenerator:
                 fontsize=label_size,
             )
 
-    def auto_gen_lims(self, data_stream):
-        """Compute min and max across all plotted data for a given data stream.
+    def auto_gen_lims(self, data_stream, ax_idx=None):
+        """Compute min and max of the plotted data for a given data stream.
 
         Args:
             data_stream: Key name in plotted data dicts (e.g., 'datax', 'datay').
+            ax_idx: If given, only data drawn on this axis is used (data
+                registered without an axis is always included).
 
         Returns:
-            Tuple of (min_value, max_value).
+            Tuple of (min_value, max_value), ignoring NaN values.
         """
         # Map legacy key names to data_storage key names
         _stream_map = {"datax": "x", "datay": "y", "dataz": "z"}
         key = _stream_map.get(data_stream, data_stream)
+        target = None if ax_idx is None else self._normalize_ax_idx(ax_idx)
+
+        def _on_axis(entry):
+            entry_ax = entry.get("ax_idx")
+            if target is None or entry_ax is None:
+                return True
+            return self._normalize_ax_idx(entry_ax) == target
 
         data = []
         if self.data_storage is not None and self.data_storage._data:
-            storage_data = self.data_storage._data
             if isinstance(self.data_storage, (LineDataStorage, ErrorBarDataStorage)):
-                for series_label, series in storage_data.items():
-                    if key in series and len(series[key]) > 0:
-                        data += list(series[key])
+                for series in self.data_storage._data.values():
+                    if key in series and len(series[key]) > 0 and _on_axis(series):
+                        data.append(np.asarray(series[key], dtype=float).ravel())
             elif isinstance(self.data_storage, MapDataStorage):
-                if key in storage_data and len(storage_data[key]) > 0:
-                    arr = np.asarray(storage_data[key])
-                    data += list(arr.flatten())
+                maps = getattr(self.data_storage, "_maps", None) or [
+                    self.data_storage._data
+                ]
+                for m in maps:
+                    if key in m and len(m[key]) > 0 and _on_axis(m):
+                        data.append(np.asarray(m[key], dtype=float).ravel())
 
-        if not data:
+        if data:
+            data = np.concatenate(data)
+            data = data[np.isfinite(data)]
+        if len(data) == 0:
             raise ValueError("No data available for '{}'".format(data_stream))
-        v_min = min(data)
-        v_max = max(data)
-        return v_min, v_max
+        return float(np.min(data)), float(np.max(data))
 
     def set_axis(
         self,
@@ -2401,7 +2479,7 @@ class FigureGenerator:
             and not self._has_custom_yticklabels(ax_idx)
         ):
             try:
-                ylims = self.auto_gen_lims("datay")
+                ylims = self.auto_gen_lims("datay", ax_idx=ax_idx)
                 yticks = np.linspace(ylims[0], ylims[1], default_yticks)
                 self.get_axis(ax_idx).set_yticks(yticks)
                 self.get_axis(ax_idx).set_ylim(yticks[0], yticks[-1])
@@ -2413,7 +2491,7 @@ class FigureGenerator:
             and not self._has_custom_xticklabels(ax_idx)
         ):
             try:
-                xlims = self.auto_gen_lims("datax")
+                xlims = self.auto_gen_lims("datax", ax_idx=ax_idx)
                 xticks = np.linspace(xlims[0], xlims[1], default_xticks)
                 self.get_axis(ax_idx).set_xticks(np.array(xticks))
                 self.get_axis(ax_idx).set_xlim(xticks[0], xticks[-1])
@@ -2421,41 +2499,34 @@ class FigureGenerator:
                 _logger.warning("Failed to auto-generate x-axis ticks")
 
         if xscale is not None:
-            self.get_axis(ax_idx).set_xscale(xscale)
-            if xformat == "fixed":
-                self.get_axis(ax_idx).xaxis.set_major_locator(
-                    ticker.FixedLocator(xticks)
-                )
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
-                    ticker.ScalarFormatter()
-                )
-
-                self.get_axis(ax_idx).xaxis.set_minor_locator(ticker.NullLocator())
-                self.get_axis(ax_idx).xaxis.set_minor_formatter(ticker.NullFormatter())
+            ax = self.get_axis(ax_idx)
+            ax.set_xscale(xscale)
+            # fixed major ticks and log minor ticks only make sense on a log
+            # axis (matches the y-axis behaviour)
+            if xscale == "log" and xformat == "fixed" and xticks is not None:
+                ax.xaxis.set_major_locator(ticker.FixedLocator(xticks))
+                ax.xaxis.set_major_formatter(ticker.ScalarFormatter())
+                ax.xaxis.set_minor_formatter(ticker.NullFormatter())
             if xformat == "scalar":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
-                    ticker.ScalarFormatter()
-                )
+                ax.xaxis.set_major_formatter(ticker.ScalarFormatter())
             if xformat == "g":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
+                ax.xaxis.set_major_formatter(
                     ticker.FuncFormatter(lambda x, _: "{:g}".format(x))
                 )
-
             if xformat == "10":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
+                ax.xaxis.set_major_formatter(
                     ticker.FuncFormatter(
                         lambda x, pos: (
                             "{{:.{:1d}f}}".format(int(np.maximum(-np.log10(x), 0)))
                         ).format(x)
                     )
                 )
-            self.get_axis(ax_idx).xaxis.set_minor_locator(
-                ticker.LogLocator(numticks=999, subs="auto")
-            )
+            if xscale == "log":
+                ax.xaxis.set_minor_locator(ticker.LogLocator(numticks=999, subs="auto"))
         if yscale is not None:
             self.get_axis(ax_idx).set_yscale(yscale)
             if yscale == "log" and format_ticks:
-                if yformat == "fixed":
+                if yformat == "fixed" and yticks is not None:
                     self.get_axis(ax_idx).yaxis.set_major_locator(
                         ticker.FixedLocator(yticks)
                     )
@@ -2519,7 +2590,7 @@ class FigureGenerator:
             self.get_axis(ax_idx).xaxis.label.set_color(xaxiscolor)
             if not self._has_custom_xticklabels(ax_idx):
                 self.get_axis(ax_idx).tick_params(axis="x", colors=xaxiscolor)
-            if self.twinx and ax_idx == 1:
+            if self._twin_axes.get(ax_idx) == "twiny":
                 self.get_axis(ax_idx).spines["top"].set_color(xaxiscolor)
             else:
                 self.get_axis(ax_idx).spines["bottom"].set_color(xaxiscolor)
@@ -2527,7 +2598,7 @@ class FigureGenerator:
             self.get_axis(ax_idx).yaxis.label.set_color(yaxiscolor)
             if not self._has_custom_yticklabels(ax_idx):
                 self.get_axis(ax_idx).tick_params(axis="y", colors=yaxiscolor)
-            if self.twiny and ax_idx == 1:
+            if self._twin_axes.get(ax_idx) == "twinx":
                 self.get_axis(ax_idx).spines["right"].set_color(yaxiscolor)
             else:
                 self.get_axis(ax_idx).spines["left"].set_color(yaxiscolor)
@@ -2716,11 +2787,13 @@ class FigureGenerator:
             cfig,
             cax=cbar_ax,
         )
-        if hasattr(self, "digitized") and self.digitized:
-            cbar.set_ticks(list(range(len(zticks))))
-        else:
-            cbar.set_ticks(zticks)
-        cbar.set_ticklabels(self.format_ticks(zticks, zformat))
+        if zticks is not None:
+            if hasattr(self, "digitized") and self.digitized:
+                cbar.set_ticks(list(range(len(zticks))))
+            else:
+                cbar.set_ticks(zticks)
+            cbar.set_ticklabels(self.format_ticks(zticks, zformat))
+        # without zticks matplotlib's automatic colorbar ticks are kept
         zlabel = self._resolve_auto_label(zlabel, "z")
         cbar.set_label(zlabel, rotation=-90, labelpad=zlabelpad)
         if self.data_storage is not None:
@@ -2767,6 +2840,7 @@ class FigureGenerator:
             ax_idx: Axis index to attach the legend to.
             bbox_to_anchor: Bounding box anchor for legend positioning.
             ncol: Number of legend columns.
+            handlelength: Length of the legend handles (in font-size units).
             reverse_legend: If True, reverse the order of legend entries.
             x_offset: Horizontal offset applied to the default legend anchor
                 for ``top``, ``bottom``, and ``right`` placements.
@@ -2796,38 +2870,25 @@ class FigureGenerator:
             "right": ("center left", (1.02 + x_offset, 0.5 + y_offset)),
         }
 
+        legend_kwargs = dict(
+            frameon=False,
+            ncol=ncol,
+            prop={"size": fontsize},
+            labelspacing=0.2,
+            columnspacing=0.4,
+            handlelength=handlelength,
+            handleheight=1,
+        )
         if loc in loc_map:
             mpl_loc, default_anchor = loc_map[loc]
             anchor = bbox_to_anchor if bbox_to_anchor is not None else default_anchor
-            self.fig.legend(
-                handles,
-                labels,
-                frameon=False,
-                loc=mpl_loc,
-                bbox_to_anchor=anchor,
-                ncol=ncol,
-                prop={"size": fontsize},
-                labelspacing=0.2,
-                columnspacing=0.4,
-                handlelength=1,
-                handleheight=1,
-                **kwargs,
-            )
+            legend_kwargs.update(loc=mpl_loc, bbox_to_anchor=anchor)
+            legend_kwargs.update(kwargs)
+            self.fig.legend(handles, labels, **legend_kwargs)
         else:
-            ax.legend(
-                handles,
-                labels,
-                frameon=False,
-                loc=loc,
-                ncol=ncol,
-                prop={"size": fontsize},
-                labelspacing=0.2,
-                columnspacing=0.4,
-                handlelength=1,
-                handleheight=1,
-                bbox_to_anchor=bbox_to_anchor,
-                **kwargs,
-            )
+            legend_kwargs.update(loc=loc, bbox_to_anchor=bbox_to_anchor)
+            legend_kwargs.update(kwargs)
+            ax.legend(handles, labels, **legend_kwargs)
 
     def add_shared_legend(
         self,
@@ -2935,9 +2996,7 @@ class FigureGenerator:
         else:
             mpl_loc = loc
             anchor = bbox_to_anchor
-        legend = self.fig.legend(
-            handles,
-            labels,
+        legend_kwargs = dict(
             frameon=False,
             loc=mpl_loc,
             ncol=ncol,
@@ -2948,6 +3007,9 @@ class FigureGenerator:
             handleheight=1,
             bbox_to_anchor=anchor,
         )
+        # extra matplotlib legend options override the defaults
+        legend_kwargs.update(kwargs)
+        legend = self.fig.legend(handles, labels, **legend_kwargs)
 
         if loc == "top" and bbox_to_anchor is None:
             self._auto_adjust_top_shared_legend(
@@ -3094,7 +3156,7 @@ class FigureGenerator:
         if file_name is not None:
             self.file_name = file_name
         if figure_description is not None:
-            self.figure_description = None
+            self.figure_description = figure_description
         self.save_fig(os.path.join(self.save_location, self.file_name))
         should_save = save_data if save_data is not None else self.save_data
         if should_save and self.data_storage is not None:
@@ -3107,8 +3169,8 @@ class FigureGenerator:
         plt.show()
 
     def close(self):
-        """Close the current figure and release its resources."""
-        plt.close()
+        """Close this generator's figure and release its resources."""
+        plt.close(self.fig)
 
     def set_default_figure_settings(
         self, font_size=10, label_size=12, svg_font_setting="none"
@@ -3150,8 +3212,8 @@ class FigureGenerator:
             Cleaned string with math-text delimiters removed.
         """
         replaceUSD = False
-        if "\$" in string:
-            string = string.replace("\$", "USD")
+        if r"\$" in string:
+            string = string.replace(r"\$", "USD")
             replaceUSD = True
         if "$" in string:
             string = string.replace("$", "")

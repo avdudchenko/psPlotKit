@@ -3,10 +3,7 @@ from psPlotKit.util.logger import define_logger
 import quantities as qs
 from psPlotKit.data_manager.ps_data import PsData
 from psPlotKit.data_manager.data_importer import PsDataImport
-from psPlotKit.data_manager.ps_costing_tool import PsCosting
 import copy
-import yaml
-import warnings
 import difflib
 from psPlotKit.data_manager.ps_expression import ExpressionNode, ExpressionKeys
 
@@ -16,6 +13,15 @@ _logger = define_logger(__name__, "PsDataManager", level="INFO")
 
 
 class PsDataManager(dict):
+    """Dictionary of :class:`PsData` keyed by ``(*directory_labels, data_key)``.
+
+    Note on masking: when :attr:`mask_data` is True and a reduction index
+    (``"reduction_idxs"``) exists for a directory, item access
+    (``dm[key]``) applies that mask to the returned :class:`PsData` in
+    place.  ``dict`` methods such as ``get``, ``values`` and ``items`` do
+    not apply the mask.
+    """
+
     def __init__(self, data_files=None):
         self.directory_keys = []
         self.data_keys = []
@@ -78,7 +84,7 @@ class PsDataManager(dict):
         directories=None,
         exact_keys=True,
         num_keys=None,
-        match_accuracy=1,
+        match_accuracy=None,
         check_import_status=True,
         evaluate_expressions=True,
         raise_error=True,
@@ -91,29 +97,41 @@ class PsDataManager(dict):
                 data_key_list=['fs.costing.LCOW','fs.water_recovery']
                 list of dicts example:
                     dict should contain:
-                        'h5key': key in h5 file and unit model
-                        'return_key': key to use when returning data (this will replace h5key)
+                        'filekey': key in h5/json file
+                        'return_key': key to use when returning data (this will replace filekey)
                         'units': (optional) - this will convert imported units if avaialble to supplied units
                         'assign_units': (optional) - this will overwrite default units to specified unit
                         'conversion_factor': (optional) - this will apply manual conversion factor to raw data before assigning units
                             only works when user passes in 'assign_units' option.
-                data_key_list=[{'h5key':'fs.costing.LCOW',
+                data_key_list=[{'filekey':'fs.costing.LCOW',
                                 'return_key':'LCOW'
                                 "assign_units": "USD/m**3"},
-                                {'h5key':'fs.water_recovery',
+                                {'filekey':'fs.water_recovery',
                                 'return_key':'Water recovery',
                                 'units': '%'}]
                 num_keys: (optional) - how many keys to return if more the 1 is found for similar named keys
                 exact_keys: (optional) - if exact keys should be imported
-                match_accuracy: (optional) - how accurately the keys need to match if exact_keys == False
+                match_accuracy: (optional) - minimum similarity in percent (0-100) for fuzzy
+                    key matching when exact_keys == False (default 60)
                 check_import_status: (optional) - if True, run check_import_status after loading (default True)
                 evaluate_expressions: (optional) - if True, run evaluate_expressions after loading (default True)
                 raise_error: (optional) - if True, check_import_status will raise KeyError on missing keys (default True)
         """
         self._load_registered_data_files()
+        if data_key_list is not None:
+            # track keys passed directly so missing ones are reported too
+            for dkl in data_key_list:
+                if (
+                    isinstance(dkl, dict)
+                    and dkl["return_key"] not in self._registered_key_import_status
+                ):
+                    self._registered_key_import_status[dkl["return_key"]] = {
+                        "file_key": dkl["filekey"],
+                        "imported": False,
+                    }
         if data_key_list is None:
             data_key_list = self.registered_key_list
-        elif data_key_list is not None and self.registered_key_list is not None:
+        elif self.registered_key_list is not None:
             data_key_list = self.registered_key_list + data_key_list
         for instance in self.PsDataImportInstances:
             instance.get_data(
@@ -234,22 +252,57 @@ class PsDataManager(dict):
     def get_costing(
         self,
         costing_groups,
-        costing_block="fs.costing",
-        costing_key="costing",
-        default_flow="fs.product.properties[0.0].flow_vol_phase[Liq]",
-        work_keys=["control_volume.work[0.0]"],
-        include_indirect_in_device_costs=True,
+        costing_package=None,
+        product_flow_key="fs.product.properties[0.0].flow_vol_phase[Liq]",
+        error_on_validation_failure=True,
     ):
-        costing_tool = PsCosting(
-            self.PsDataImportInstances,
-            costing_block=costing_block,
-            costing_key=costing_key,
-            default_flow=default_flow,
-            work_keys=work_keys,
-            include_indirect_in_device_costs=include_indirect_in_device_costs,
+        """Compute costs for the given costing groups.
+
+        Convenience wrapper around :class:`PsCostingManager`.  When no
+        *costing_package* is given, a :class:`WaterTapCostingPackage` with a
+        volumetric product flow (LCOW) is used.
+
+        Results are stored under ``("costing", group_name, key)`` for each
+        group (e.g. ``("costing", "RO", "LCOW_capex")``) and
+        ``("costing", "total", key)`` for the sum over groups.
+
+        Args:
+            costing_groups: List of :class:`PsCostingGroup` instances.
+            costing_package: A :class:`PsCostingPackage`.  Defaults to
+                ``WaterTapCostingPackage`` with
+                ``register_product_flow(product_flow_key)``.
+            product_flow_key: h5 key of the product flow, used only when
+                *costing_package* is not given.
+            error_on_validation_failure: Raise if a validation against the
+                reference data in the file fails.
+
+        Returns:
+            The :class:`PsCostingManager` that performed the build.
+        """
+        from psPlotKit.data_manager.ps_costing import (
+            PsCostingGroup,
+            PsCostingManager,
         )
-        costing_tool.define_groups(costing_groups)
-        costing_tool.get_costing_data(PsDataManager=self)
+
+        if isinstance(costing_groups, dict) or not all(
+            isinstance(g, PsCostingGroup) for g in costing_groups
+        ):
+            raise TypeError(
+                "get_costing expects a list of PsCostingGroup instances. The "
+                "dict-based group format of the removed ps_costing_tool is no "
+                "longer supported; see the costing guide for the "
+                "PsCostingGroup/PsCostingManager API."
+            )
+        if costing_package is None:
+            from psPlotKit.data_manager.costing_packages.watertap_costing import (
+                WaterTapCostingPackage,
+            )
+
+            costing_package = WaterTapCostingPackage()
+            costing_package.register_product_flow(product_flow_key)
+        manager = PsCostingManager(self, costing_package, list(costing_groups))
+        manager.build(error_on_validation_failure=error_on_validation_failure)
+        return manager
 
     def _get_data_key(self, udir):
         if isinstance(udir, tuple):
@@ -399,11 +452,16 @@ class PsDataManager(dict):
         self.selected_directories = []
 
     def get_selected_data(self, flatten=False):
-        return_list = []
-        PsData = PsDataManager()
+        """Return a new :class:`PsDataManager` holding the selected data.
+
+        ``flatten`` is accepted for backwards compatibility and ignored.
+        """
+        selected = PsDataManager()
         for dir_key in self.selected_directories:
-            PsData.add_data(self[dir_key].__dir_key, self[dir_key].__key, self[dir_key])
-        return PsData
+            selected.add_data(
+                self[dir_key].__dir_key, self[dir_key].__key, self[dir_key]
+            )
+        return selected
 
     def select_dir_keys(
         self, selected_keys, require_all_in_dir, exact, return_all_if_non_found=True
@@ -543,7 +601,7 @@ class PsDataManager(dict):
                         units=norm_units,
                     ),
                 )
-                for related_key in related_keys:
+                for related_key in related_keys or []:
                     idx = np.where(data == base_value)[0]
                     if len(idx) == 0:
                         _logger.info(
@@ -626,16 +684,16 @@ class PsDataManager(dict):
             if isinstance(key, np.ndarray):
                 key = tuple(key)
             if to_units is not None:
-                _data = self[key]
+                # convert a copy so the stored data keeps its units
+                _data = copy.deepcopy(self[key])
                 _data.to_units(to_units)
-                d = self[key].data
+                d = _data.data
             else:
                 d = self[key].data
             return d
 
         _function_dict = {}
         for key, data_keys in function_dict.items():
-            print(key, data_keys)
             if isinstance(data_keys, dict) == False:
                 data = np.array(get_dim_data(data_keys))
             else:
@@ -714,6 +772,14 @@ class PsDataManager(dict):
         if new_directory is None:
             new_directory = self.reduced_data
 
+        def has_label(obj, label):
+            """True if *label* equals *obj* or any (nested) element of it."""
+            if obj == label:
+                return True
+            if isinstance(obj, (tuple, list)):
+                return any(has_label(o, label) for o in obj)
+            return False
+
         def sort_idxs(idxs):
             try:
                 sorted_idxs = np.argsort(idxs)
@@ -733,59 +799,56 @@ class PsDataManager(dict):
             if (
                 new_directory not in working_directory
                 and data_key == self._get_data_key(working_directory)
-                and all(dkey in str(working_directory) for dkey in stack_keys)
+                and all(has_label(working_directory, dkey) for dkey in stack_keys)
             ):
-                all_keys = all(dkey in str(working_directory) for dkey in stack_keys)
-                if all_keys:
-                    dir_to_stack.append(working_directory)
-                    keys_to_process.remove(working_directory)
-                    ukey = None
-                    work_dir = None
-                    for ud in working_directory:
-                        all_keys = all(dkey in str(ud) for dkey in stack_keys)
-                        if all_keys:
-                            ukey = ud
-                        elif str(data_key) not in str(ud):
-                            if work_dir is None:
-                                if isinstance(ud, tuple):
-                                    work_dir = [ud]
-                                else:
-                                    work_dir = ud
+                dir_to_stack.append(working_directory)
+                keys_to_process.remove(working_directory)
+                ukey = None
+                work_dir = None
+                for ud in working_directory:
+                    if all(has_label(ud, dkey) for dkey in stack_keys):
+                        ukey = ud
+                    elif ud != data_key:
+                        if work_dir is None:
+                            if isinstance(ud, tuple):
+                                work_dir = [ud]
                             else:
-                                work_dir.append(ud)
-                    if ukey is None:
-                        raise IndexError(
-                            "Could not find index to stack over dir: {}, stack keys {}".format(
-                                stack_keys, working_directory
-                            )
+                                work_dir = ud
+                        else:
+                            work_dir.append(ud)
+                if ukey is None or not isinstance(ukey, (tuple, list)):
+                    raise IndexError(
+                        "Could not find index to stack over dir: {}, stack keys {}".format(
+                            working_directory, stack_keys
                         )
-                    ukey = list(ukey)
-                    for dkey in stack_keys:
-                        ukey.remove(dkey)
-                    if len(ukey) == 1:
-                        ukey = ukey[0]
-                    stack_dir = list(working_directory)[:]
-                    try:
-                        stack_dir.remove(data_key)
-                    except ValueError:
-                        print(
-                            "could not remove data key from dir",
-                            data_key,
-                            working_directory,
+                    )
+                ukey = list(ukey)
+                for dkey in stack_keys:
+                    ukey.remove(dkey)
+                if len(ukey) == 1:
+                    ukey = ukey[0]
+                stack_dir = list(working_directory)[:]
+                try:
+                    stack_dir.remove(data_key)
+                except ValueError:
+                    _logger.debug(
+                        "could not remove data key {} from dir {}".format(
+                            data_key, working_directory
                         )
-                    stack_idxs.append(ukey)
-                    if isinstance(work_dir, list):
-                        work_dir = tuple(work_dir)
-                    if work_dir not in unique_dirs:
-                        unique_dirs[work_dir] = {
-                            "dirs": [working_directory],
-                            "stack_dir": [stack_dir],
-                            "idxs": [ukey],
-                        }
-                    else:
-                        unique_dirs[work_dir]["dirs"].append(working_directory)
-                        unique_dirs[work_dir]["stack_dir"].append(stack_dir)
-                        unique_dirs[work_dir]["idxs"].append(ukey)
+                    )
+                stack_idxs.append(ukey)
+                if isinstance(work_dir, list):
+                    work_dir = tuple(work_dir)
+                if work_dir not in unique_dirs:
+                    unique_dirs[work_dir] = {
+                        "dirs": [working_directory],
+                        "stack_dir": [stack_dir],
+                        "idxs": [ukey],
+                    }
+                else:
+                    unique_dirs[work_dir]["dirs"].append(working_directory)
+                    unique_dirs[work_dir]["stack_dir"].append(stack_dir)
+                    unique_dirs[work_dir]["idxs"].append(ukey)
         if unique_dirs != {}:
             # _logger.info("Stacking: {}".format(dir_to_stack))
             # _logger.info("Stack indexes are: {}".format(stack_idxs))
@@ -897,11 +960,12 @@ class PsDataManager(dict):
                     new_dirs.append(new_dir)
                     new_keys.append(data_key)
                     new_keys.append(stack_keys)
-                except:
-                    pass
-                    # _logger.error(
-                    #     "Could not stack data for dir {}, key {}".format(uq, data_key)
-                    # )
+                except Exception as exc:
+                    _logger.warning(
+                        "Could not stack data for dir {}, key {}: {}".format(
+                            uq, data_key, exc
+                        )
+                    )
         return unique_dirs, keys_to_process
 
     def add_mask(self, directory, indexes, data_shape=None, shape="1D"):
@@ -916,15 +980,14 @@ class PsDataManager(dict):
 
     def _reduce_data(self, reduction_type, data):
         if reduction_type == "min":
-            nan_max = np.nanmax(data)
-
-            nan_max = 1e10
-            data = np.nan_to_num(data, nan=nan_max)
+            # NaN (infeasible) points can never be the minimum; columns
+            # with no finite value get a NaN reduction index
+            data = np.where(np.isnan(data), np.inf, data)
             sd = data.shape
-            idx = np.nanargmin(data, axis=0)
+            idx = np.argmin(data, axis=0)
             min_data = np.take_along_axis(data, np.expand_dims(idx, axis=0), axis=0)[0]
             r_idx = np.array(idx, dtype=float)
-            r_idx[min_data == nan_max] = np.nan
+            r_idx[np.isinf(min_data)] = np.nan
         else:
             raise TypeError("Reduction type {} not implemented".format(reduction_type))
         return r_idx, sd
@@ -966,22 +1029,22 @@ class PsDataManager(dict):
             stack_keys = [stack_keys]
 
         # for axk in axis_keys:
-        mask_data = False
-        if self.mask_data == True:
-            mask_data = True
-            self.mask_data = False
-        self.global_reduction_directory, keys_to_process = self.generate_data_stack(
-            stack_keys, data_key, reduction_type, new_directory=directory
-        )
-
-        if stack_all_data:
-            self.stack_all_data(
-                stack_keys,
-                pad_missing_data,
-                stack_directory=directory,
-                keys_to_process=keys_to_process,
+        mask_data = self.mask_data
+        self.mask_data = False
+        try:
+            self.global_reduction_directory, keys_to_process = self.generate_data_stack(
+                stack_keys, data_key, reduction_type, new_directory=directory
             )
-        self.mask_data = mask_data
+
+            if stack_all_data:
+                self.stack_all_data(
+                    stack_keys,
+                    pad_missing_data,
+                    stack_directory=directory,
+                    keys_to_process=keys_to_process,
+                )
+        finally:
+            self.mask_data = mask_data
 
     def check_import_status(self, raise_error=False):
         """Check if all registered keys have been imported.
@@ -1257,7 +1320,10 @@ class PsDataManager(dict):
                     units=_effective_units,
                 )
                 result.data_key = return_key
-                result.data_label = return_key
+                # use the last element of tuple keys as a readable axis label
+                result.data_label = (
+                    return_key[-1] if isinstance(return_key, tuple) else return_key
+                )
 
                 # if assign_units is not None:
                 #     result.assign_units(assign_units)

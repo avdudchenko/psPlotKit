@@ -1,10 +1,10 @@
 name: Checks
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     tags: ['*']
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 concurrency: 
   group: ${{ github.head_ref || github.ref }}
@@ -14,6 +14,7 @@ env:
   PYTEST_ADDOPTS: --color=yes
   PIP_PROGRESS_BAR: "off"
   KERNEL_NAME: psPlotKit
+  MPLBACKEND: Agg
 defaults:
   run:
     # -l: login shell, needed when using Conda:
@@ -41,7 +42,7 @@ jobs:
           black --check .
 
   pytest-dev:
-    name: pytest (${{ matrix.os }}/${{ matrix.python-version }}/${{ matrix.install-mode }}/${{ matrix.pytest_folders }})
+    name: pytest (${{ matrix.os }}/${{ matrix.python-version }}/${{ matrix.install-mode }})
     runs-on: ${{ matrix.os-version }}
     needs: [code-formatting]
     strategy:
@@ -87,9 +88,6 @@ jobs:
         name: Install (standard)
         run: |
           pip install "git+${{ format('{0}/{1}@{2}', github.server_url, github.repository, github.ref) }}"
-      - if: matrix.coverage
-        name: Enable coverage for pytest
-        run: echo PYTEST_ADDOPTS="$PYTEST_ADDOPTS --cov --cov-report=xml" >> $GITHUB_ENV
       - name: Run pytest 
         run: |
           pip install pytest  # ensure pytest is installed (should do nothing if already present from requirements-dev.txt)
@@ -98,7 +96,7 @@ jobs:
         if: matrix.coverage
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report-${{ matrix.os }}-${{ matrix.pytest_folders }}
+          name: coverage-report-${{ matrix.os }}-${{ matrix.python-version }}
           path: coverage.xml
           if-no-files-found: error
            

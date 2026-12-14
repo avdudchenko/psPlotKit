@@ -1301,3 +1301,85 @@ class TestRegisterDataFile:
         count_after_first = len(dm.PsDataImportInstances)
         dm.load_data()
         assert len(dm.PsDataImportInstances) == count_after_first
+
+
+class TestRefactorPhase3Manager:
+    """Regression tests for PsDataManager fixes in refactor phase 3."""
+
+    @staticmethod
+    def _stack_dm():
+        dm = PsDataManager()
+        dm.add_data(
+            [("number_of_stages", 1)], "cost", PsData("cost", "t", [3.0, np.nan, 1.0])
+        )
+        dm.add_data(
+            [("number_of_stages", 2)], "cost", PsData("cost", "t", [2.0, np.nan, 5.0])
+        )
+        return dm
+
+    def test_reduce_data_min_and_all_nan_column(self):
+        dm = self._stack_dm()
+        dm.reduce_data(
+            stack_keys="number_of_stages", data_key="cost", reduction_type="min"
+        )
+        idx = dm[("stacked_data", "reduction_idxs")].data
+        assert idx[0] == 1 and idx[2] == 0
+        assert np.isnan(idx[1])
+        assert dm.mask_data is True
+
+    def test_stack_keys_match_whole_labels_only(self):
+        dm = self._stack_dm()
+        dm.reduce_data(stack_keys="stages", data_key="cost", reduction_type="min")
+        assert not any("stacked_data" in str(k) for k in dm.keys())
+
+    def test_reduce_data_restores_mask_flag_on_error(self, monkeypatch):
+        dm = self._stack_dm()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(dm, "generate_data_stack", boom)
+        with pytest.raises(RuntimeError):
+            dm.reduce_data(stack_keys="number_of_stages", data_key="cost")
+        assert dm.mask_data is True
+
+    def test_normalize_data_without_related_keys(self):
+        dm = PsDataManager()
+        dm.add_data("d", "x", PsData("x", "t", [1.0, 2.0, 4.0]))
+        dm.normalize_data({"x": 2.0}, norm_units="dimensionless")
+        np.testing.assert_allclose(
+            dm[("d", "normalized_data", "x")].data, [-0.5, 0.0, 1.0]
+        )
+
+    def test_eval_function_does_not_convert_stored_data(self):
+        dm = PsDataManager()
+        dm.add_data("d", "length", PsData("length", "t", [1.0, 2.0], "m"))
+        dm.eval_function(
+            "d",
+            "double_cm",
+            lambda x: 2 * x,
+            {"x": {"keys": ("d", "length"), "units": "cm"}},
+        )
+        np.testing.assert_allclose(dm[("d", "double_cm")].data, [200.0, 400.0])
+        assert dm[("d", "length")].sunits == "m"
+        np.testing.assert_allclose(dm[("d", "length")].data, [1.0, 2.0])
+
+
+class TestExpressionKeyCollisionsPhase3:
+    def test_prefix_key_is_not_a_collision(self):
+        ek = ExpressionKeys(["LCOW_total"])
+        ek.add_key("LCOW")
+        assert ek.LCOW.key == "LCOW"
+        assert ek.LCOW_total.key == "LCOW_total"
+
+    def test_prefix_key_independent_of_order(self):
+        for keys in (["LCOW", "LCOW_total"], ["LCOW_total", "LCOW"]):
+            ek = ExpressionKeys(keys)
+            assert ek.LCOW.key == "LCOW"
+            assert ek.LCOW_total.key == "LCOW_total"
+
+    def test_real_collisions_still_suffixed(self):
+        ek = ExpressionKeys(["a-b", "a+b"])
+        ek.add_key("a*b")
+        safes = {ek._original_to_safe[k] for k in ["a-b", "a+b", "a*b"]}
+        assert len(safes) == 3

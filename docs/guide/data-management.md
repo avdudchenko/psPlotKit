@@ -30,14 +30,20 @@ dm.register_data_key(
 
 ### `register_data_key` Parameters
 
+`register_data_key(file_key, return_key, units=None, assign_units=None,
+conversion_factor=None, directory=None, search_directories=None)`
+
 | Parameter | Description |
 |-----------|-------------|
 | `file_key` | Key path in the HDF5/JSON file |
 | `return_key` | Short name for referencing |
 | `units` | Convert imported data to these units |
 | `assign_units` | Assign units without converting |
-| `conversion_factor` | Manual scaling factor |
-| `directories` | Restrict to specific directories |
+| `conversion_factor` | Scale raw data before `assign_units` |
+| `directory` | Extra directory label added to the storage key |
+| `search_directories` | Only import from matching directories (see [Data Import](data-import.md#specifying-data-keys)) |
+
+Keys can also be passed directly as dicts: `dm.load_data([{"filekey": ..., "return_key": ...}])`.
 
 ## Loading Data
 
@@ -47,8 +53,8 @@ dm.load_data()
 
 `load_data` performs three steps:
 
-1. **Import** — reads data from files for all registered keys
-2. **Check import status** — verifies all keys were found (controllable via `check_import_status`)
+1. **Import** — reads data from files for all registered keys and any keys passed in
+2. **Check import status** — verifies all keys were found and raises `KeyError` if one is missing (controllable via `check_import_status` and `raise_error`)
 3. **Evaluate expressions** — computes any registered expressions (controllable via `evaluate_expressions`)
 
 ```python
@@ -66,7 +72,7 @@ dm.load_data(evaluate_expressions=False)
 
 Data is stored under composite tuple keys built from directory labels and data keys:
 
-- **Single-directory files:** `("LCOW",)` or simply `"LCOW"`
+- **Single-directory files:** the plain return key, e.g. `"LCOW"`
 - **Multi-directory files:** `(("erd_type", "pressure_exchanger"), "membrane_cost", "LCOW")`
 
 ## Inspecting Data
@@ -95,9 +101,12 @@ dm.add_data(dir_key, "my_ratio", ratio)
 
 ```python
 dm.select_data(["LCOW", "recovery"])
-selected = dm.get_selected_data()        # dict for plotters
+selected = dm.get_selected_data()        # a new PsDataManager holding the selection
 dm.clear_selected_data()                 # reset selection
 ```
+
+`get_selected_data()` returns a `PsDataManager`, which is what every plotter
+expects as its input.
 
 ### Selection Parameters
 
@@ -111,67 +120,64 @@ dm.clear_selected_data()                 # reset selection
 
 ## Reducing / Stacking Data
 
-Combine data across directories:
+When a sweep is repeated over a discrete option (e.g. number of stages),
+`reduce_data` picks, at each sweep point, the option with the lowest value of
+`data_key`:
 
 ```python
 dm.reduce_data(
-    stack_keys="number_of_stages",
-    data_key="LCOW",
-    reduction_type="min",
+    stack_keys="number_of_stages",              # directory label that varies
+    data_key=("costing", "total", "LCOW"),      # key to minimize; tuples allowed
+    reduction_type="min",                       # only "min" is implemented
 )
+dm.select_data(["stacked_data"], True)
+reduced = dm.get_selected_data()
 ```
 
-This stacks data from directories sharing `stack_keys`, then applies the reduction (`"min"`, `"max"`, `"unique"`).
+- The reduced data are stored under `("stacked_data", ...)` keys.
+- `("stacked_data", "reduction_idxs")` records which option was chosen at
+  each point (NaN where every option failed).
+- `stack_keys` must match whole directory labels.
 
 ## Normalizing Data
 
+`normalize_data` computes the relative change `(x - base) / base` for each key
+in `base_value_dict`. `related_keys` are normalized against their value at the
+point where the key equals its base value (interpolated if needed):
+
 ```python
 dm.normalize_data(
-    base_value_dict={"LCOW": 1.0},
+    base_value_dict={"recovery": 50},
     norm_units="%",
+    related_keys=["LCOW"],
 )
 ```
+
+Results are stored under `(..., "normalized_data", key)`.
 
 ## Evaluating Custom Functions
 
+`function_dict` maps function arguments to **full** data keys, as listed by
+`dm.display()`. For a multi-directory file that is `(dir_key, "LCOW")`; for a
+single-directory file it is just `"LCOW"` and `directory` is `None`. Use a
+dict entry to convert units first (the stored data is not changed):
+
 ```python
+dir_key = dm.directory_keys[0]   # multi-directory file
 dm.eval_function(
     directory=dir_key,
-    name="custom_calc",
-    function=my_function,
-    function_dict={"x": "LCOW", "y": "recovery"},
-    units="dimensionless",
+    name="lcow_per_recovery",
+    function=lambda x, y: x / y,
+    function_dict={
+        "x": (dir_key, "LCOW"),
+        "y": {"keys": (dir_key, "recovery"), "units": "dimensionless"},
+    },
+    units="USD/m**3",
 )
 ```
 
-## Exporting Data to CSV
+For most arithmetic, [expressions](expressions.md) are simpler.
 
-You can export all loaded data to CSV files directly from the manager:
+## Exporting Data
 
-```python
-dm.export_data_to_csv("results")
-```
-
-The export behaviour depends on how many directories the manager contains:
-
-- **Single directory** — writes one CSV file. If the path doesn't end in `.csv`, the extension is appended automatically (e.g. `"results"` → `results.csv`).
-- **Multiple directories** — creates a folder and writes one CSV per directory. If the path ends in `.csv`, the extension is stripped to form the folder name (e.g. `"results.csv"` → `results/`).
-
-Column headers are built from each data key's label and units (e.g. `LCOW (USD/m**3)`).
-
-```python
-# single directory — creates results.csv
-dm.export_data_to_csv("results")
-
-# multiple directories — creates output/ folder with one CSV per directory
-dm.export_data_to_csv("output")
-```
-
-You can also use the `PsDataExporter` class directly for more control:
-
-```python
-from psPlotKit.data_manager.ps_data_exporter import PsDataExporter
-
-exporter = PsDataExporter(dm, "my_results.csv")
-written_files = exporter.export()
-```
+See [Exporting Data](exporter.md) for writing data to CSV.

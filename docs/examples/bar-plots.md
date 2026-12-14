@@ -18,7 +18,7 @@ for i, x in enumerate(xdata):
     fig.plot_bar(i, bar_length[i], bottom=bar_start[i])
 
 fig.set_axis_ticklabels(xticklabels=xdata, yticks=[-30, 0, 30])
-fig.save_fig("vertical_bars")
+fig.save_fig("simple_bar_vertical")
 fig.show()
 ```
 
@@ -34,7 +34,7 @@ for i, x in enumerate(xdata):
     fig_h.plot_bar(i, bar_length[i], bottom=bar_start[i], vertical=False)
 
 fig_h.set_axis_ticklabels(yticklabels=xdata, xticks=[-30, 0, 30])
-fig_h.save_fig("horizontal_bars")
+fig_h.save_fig("simple_bar_horizontal")
 fig_h.show()
 ```
 

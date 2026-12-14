@@ -1,12 +1,13 @@
-from psPlotKit.data_plotter.fig_generator import figureGenerator
+import copy
+
+from psPlotKit.data_plotter.fig_generator import FigureGenerator
 from psPlotKit.util.util_funcs import create_save_location
-from psPlotKit.data_plotter.ps_line_plotter import linePlotter
 import numpy as np
 
 __author__ = "Alexander V. Dudchenko "
 
 
-class boxPlotter:
+class BoxPlotter:
     def __init__(
         self, PsData, save_location="", save_folder=None, save_name=None, show_fig=True
     ):
@@ -25,12 +26,12 @@ class boxPlotter:
         self.data_index_to_label = {}
 
     def _select_data(self, xkeys, ykeys):
-        # print(ykeys)
         self.PsData.select_data(xkeys, require_all_in_dir=False)
         self.PsData.select_data(ykeys, require_all_in_dir=False, add_to_existing=True)
 
     def define_line_groups(self, line_groups=None):
-        self.line_groups = line_groups
+        # copy so the caller's dicts are not modified while plotting
+        self.line_groups = copy.deepcopy(line_groups) if line_groups else {}
         self.line_indexes = {}
 
     def define_index_labels(self, index_labels):
@@ -52,7 +53,6 @@ class boxPlotter:
                     break
             if idx == None:
                 # _logger.info("Did not find line color group")
-                # print("auto", label)
                 if single_group:
                     auto_label = "single_group"
                 else:
@@ -65,9 +65,8 @@ class boxPlotter:
                 else:
                     idx = 0
                     self.line_indexes[auto_label] = {"idx": 0}
-                # print(idx, label, auto_label)
             if isinstance(idx, int):
-                color = self.line_colors[idx]
+                color = self.line_colors[idx % len(self.line_colors)]
             else:
                 color = idx
             return color
@@ -104,7 +103,6 @@ class boxPlotter:
                 else:
                     skeys = [dkey]
 
-                # print(key, dkey, data)
                 data_keys.append(tuple(skeys))
                 data_list.append(data)
         return data_keys, data_list
@@ -115,15 +113,12 @@ class boxPlotter:
     def _get_ydata(self, selected_keys, ydata):
         ykey_data = []
         for skey in selected_keys:
-            # print(skey, ydata)
             if isinstance(ydata, list) or isinstance(ydata, tuple):
                 all_test = all(str(ykey) in str(skey) for ykey in ydata)
             else:
                 all_test = ydata in str(skey)
             if all_test:
                 ykey_data.append(skey)
-                # print(ydata, skey)
-        # print(ykey_data)
         return ykey_data
 
     def _replace_key(self, skey, xdata):
@@ -153,13 +148,11 @@ class boxPlotter:
         self.box_groups = {}
         self.boxes = {}
         self.box_positions = []
-        # print("line_groups", self.line_groups)
         box_index = 0
         for ykey in ydata:
             for skey in self._get_ydata(selected_keys, ykey):
                 for sk in skey:
                     if self._test_key_in_key(ykey, skey):
-                        # print("sk", skey, sk, ykey)
                         _label = None
                         max_delta = None
                         for key in self.data_index_to_label:
@@ -185,7 +178,6 @@ class boxPlotter:
                                 _label = list(sk)[:]
                                 if isinstance(ydata, list) or isinstance(ydata, tuple):
                                     for yd in ydata:
-                                        # print("t", _label, yd)
                                         if yd in _label:
                                             _label.remove(yd)
 
@@ -194,14 +186,12 @@ class boxPlotter:
                                         _label.remove(ydata)
                                 if len(_label) == 1:
                                     _label = _label[0]
-                                # print(_label)
                                 if isinstance(_label, str) == False:
                                     _label = " ".join(map(str, _label))
                             else:
                                 _label = sk
 
                         plot_label = _label
-                        # print("self.plot_lines", self.plot_lines)
                         cur_box = {}
                         raw_ydata = self.selected_data[skey]
                         raw_xdata = self.selected_data[self._replace_key(skey, xdata)]
@@ -218,18 +208,13 @@ class boxPlotter:
                                 mx = max_delta
                             else:
                                 mx = np.min([abs(min_range), abs(max_range)])
+                            # np.interp needs increasing sample points
+                            y_vals = np.asarray(raw_ydata.data, dtype=float)
+                            x_vals = np.asarray(raw_xdata.data, dtype=float)
+                            order = np.argsort(y_vals)
                             min_delta, max_delta = np.interp(
-                                [-mx, mx], raw_ydata.data, raw_xdata.data
+                                [-mx, mx], y_vals[order], x_vals[order]
                             )
-                            # print(
-                            #     "uniqual range",
-                            #     skey,
-                            #     min_range,
-                            #     max_range,
-                            #     "out",
-                            #     min_delta,
-                            #     max_delta,
-                            # )
                         else:
                             min_delta, max_delta = np.min(min_range), np.max(max_range)
                         _order = np.argsort([min_delta, max_delta])
@@ -258,10 +243,8 @@ class boxPlotter:
                         if self.line_groups != {}:
 
                             for g_key in self.line_groups:
-                                # print("g_key", skey, g_key, g_key in str(skey))
                                 if g_key in str(skey):
                                     _label = tuple([g_key, _label])
-                                    plot_label.replace(g_key, "")
                                     if "color" in self.line_groups[g_key]:
                                         cur_box["color"] = self.line_groups[g_key][
                                             "color"
@@ -278,25 +261,19 @@ class boxPlotter:
                         self.boxes[_label] = cur_box
                         box_index += 1
                         break
-        # print("boxes", self.boxes)
-        # print("box_groups", self.box_groups)
 
     def plot_tornado_plot(
         self, xdata, ydata, axis_options=None, generate_plot=True, fig_options=None
     ):
         self._select_data(xdata, ydata)
         self.selected_data = self.PsData.get_selected_data()
-        self.PsData.display()
-        # print("sk", self.selected_data.keys())
         self.generate_groups_lines = self._get_group_options(
             self.selected_data.keys(), xdata, ydata
         )
         self.index = 0
-        if axis_options is None:
-            self.axis_options = {}
-        else:
-            self.axis_options = axis_options
-            self.axis_ticklabels = axis_options
+        # copy so the caller's dict is not modified; tick labels share it
+        self.axis_options = dict(axis_options) if axis_options else {}
+        self.axis_ticklabels = self.axis_options
         if self.axis_options.get("xlabel") == None:
             self.axis_options["xlabel"] = self._get_axis_label(
                 self.xdata_label, self.xunit
@@ -307,29 +284,21 @@ class boxPlotter:
         if generate_plot:
             self.generate_figure()
 
-        if self.save_name is not None:
-            self.fig.save(self.save_location, self.save_name)
-
-        if self.show_fig:
-            self.fig.show()
-
-        self.fig.close()
-
     def plot_imported_data(self, opts):
-        if opts is not None:
-            self.fig = figureGenerator(**opts)
-            self.fig.init_figure(**opts)
+        opts = dict(opts) if opts else {}
+        if "fig_object" in opts:
+            self.fig = opts["fig_object"]
+            self._owns_fig = False
         else:
-            self.fig = figureGenerator()
-            self.fig.init_figure()
-        plotted_legend = []  # TODO: this is not used
+            self.fig = FigureGenerator(**opts)
+            self.fig.init_figure(**opts)
+            self._owns_fig = True
 
         self.ylabels = []
         idx = len(self.boxes.keys()) - 1
-        # print(self.boxes)
         for box_label, box in self.boxes.items():
-            if box_label != self.ylabels:
-                self.ylabels.append(box_label)
+            # labels are dict keys, so each one is unique
+            self.ylabels.append(box_label)
             box["vertical"] = False
             box["x_pos"] = idx - box["x_pos"]
             self.fig.plot_bar(**box)
@@ -337,7 +306,18 @@ class boxPlotter:
         self.axis_ticklabels["yticks"] = np.array(self.box_positions) - 0.5
 
     def generate_figure(self):
-        # print(self.axis_options)
+        """Apply axis options and tick labels, add the legend, then
+        save/show/close (a figure passed in via ``fig_object`` is not closed).
+        """
         self.fig.set_axis(**self.axis_options)
         self.fig.set_axis_ticklabels(**self.axis_ticklabels)
         self.fig.add_legend()
+
+        if self.save_name is not None:
+            self.fig.save(self.save_location, self.save_name)
+
+        if self.show_fig:
+            self.fig.show()
+
+        if getattr(self, "_owns_fig", True):
+            self.fig.close()

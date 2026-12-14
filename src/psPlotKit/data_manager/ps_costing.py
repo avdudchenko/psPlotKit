@@ -296,24 +296,46 @@ class PsCostingPackage:
         file_key=None,
         units=None,
         assign_units=None,
+        alternate_names=None,
+        optional=False,
     ):
         """Register a global costing parameter.
 
         If *file_key* is omitted it defaults to
         ``"{costing_block}.{name}"``.
 
+        Several candidate h5 keys can be given (via a list *file_key*
+        and/or *alternate_names*) to support files written by different
+        versions of a flowsheet/costing package.  During
+        :meth:`PsCostingManager.build` the first candidate present in the
+        data is used.
+
         Args:
             name: Return key / label for this parameter.
-            file_key: Full h5 key.  Defaults to ``costing_block.name``.
+            file_key: Full h5 key, or a list of candidate keys.  Defaults
+                to ``costing_block.name``.
             units: Units to convert the imported value to.
             assign_units: Units to assign (overriding auto-detection).
+            alternate_names: Other parameter names on the costing block
+                to try if the primary key is absent, e.g.
+                ``["factor_total_investment"]``.
+            optional: If *True*, the parameter is skipped (not imported)
+                when none of its candidate keys exist in the data,
+                instead of raising.  Formulae must not depend on an
+                optional parameter.
         """
         if file_key is None:
-            file_key = "{}.{}".format(self.costing_block, name)
+            candidates = ["{}.{}".format(self.costing_block, name)]
+        else:
+            candidates = _ensure_list(file_key)
+        for alt in _ensure_list(alternate_names):
+            candidates.append("{}.{}".format(self.costing_block, alt))
         self._parameters[name] = {
-            "file_key": file_key,
+            "file_key": candidates[0],
+            "file_key_candidates": candidates,
             "units": units,
             "assign_units": assign_units,
+            "optional": optional,
         }
 
     def add_formula(self, return_key, builder, units=None, assign_units=None):
@@ -403,9 +425,11 @@ class PsCostingPackage:
         Args:
             formula_key: The formula return key to validate (must match
                 a key passed to :meth:`add_formula`).
-            file_key: Full h5 key for the reference data.  Will be
-                auto-registered as ``("costing", "validation",
-                formula_key)``.
+            file_key: Full h5 key for the reference data, or a list of
+                candidate keys (the first one present in the data is
+                used).  Will be auto-registered as ``("costing",
+                "validation", formula_key)``.  If no candidate exists
+                the validation is skipped with a warning.
             reference_key: Return key already registered on the data
                 manager that holds the reference data.
             rtol: Relative tolerance for comparison.
@@ -419,6 +443,7 @@ class PsCostingPackage:
             {
                 "formula_key": formula_key,
                 "file_key": file_key,
+                "file_key_candidates": _ensure_list(file_key),
                 "reference_key": reference_key,
                 "rtol": rtol,
                 "atol": atol,
@@ -507,6 +532,8 @@ class PsCostingManager:
         self._group_flow_type_keys = {}  # group_name → {flow_type → [return_keys]}
         self._per_group_formula_keys = {}  # formula_return_key → [per-group rks]
         self._unfound_unit_keys = []  # list of (group, unit, cost_type, suffix)
+        self._skipped_parameters = set()  # optional parameters absent from data
+        self._validation_refs = []  # resolved validations for this manager
 
     # ------------------------------------------------------------------
     # public API
@@ -580,6 +607,14 @@ class PsCostingManager:
             "Searching {} available keys for costing data.".format(len(available))
         )
         self._unfound_unit_keys = []
+        # Reset discovery state so repeated build() calls do not accumulate
+        # (and double count) keys from a previous run.
+        self._discovered_keys = {}
+        self._group_capex_keys = {}
+        self._group_fixed_opex_keys = {}
+        self._flow_type_keys = {}
+        self._group_flow_type_keys = {}
+        self._per_group_formula_keys = {}
 
         for group in self.costing_groups:
             capex_return_keys = []
@@ -597,11 +632,11 @@ class PsCostingManager:
                             (group.name, unit_name, "capex", suffix)
                         )
                     for file_key in found:
-                        rk = self._make_return_key(
+                        rk = self._add_discovered_key(
                             group.name, unit_name, "capex", suffix, file_key
                         )
-                        self._discovered_keys[rk] = file_key
-                        capex_return_keys.append(rk)
+                        if rk not in capex_return_keys:
+                            capex_return_keys.append(rk)
 
                 # -- costing-block based fixed OPEX keys --
                 for suffix in unit_def["fixed_opex_keys"]:
@@ -613,11 +648,11 @@ class PsCostingManager:
                             (group.name, unit_name, "fixed_opex", suffix)
                         )
                     for file_key in found:
-                        rk = self._make_return_key(
+                        rk = self._add_discovered_key(
                             group.name, unit_name, "fixed_opex", suffix, file_key
                         )
-                        self._discovered_keys[rk] = file_key
-                        fixed_opex_return_keys.append(rk)
+                        if rk not in fixed_opex_return_keys:
+                            fixed_opex_return_keys.append(rk)
 
                 # -- costing-block based flow keys --
                 for flow_type, suffixes in unit_def["flow_keys"].items():
@@ -637,11 +672,12 @@ class PsCostingManager:
                                 )
                             )
                         for file_key in found:
-                            rk = self._make_return_key(
+                            rk = self._add_discovered_key(
                                 group.name, unit_name, "flow", suffix, file_key
                             )
-                            self._discovered_keys[rk] = file_key
-                            flow_type_return_keys.setdefault(flow_type, []).append(rk)
+                            ft_keys = flow_type_return_keys.setdefault(flow_type, [])
+                            if rk not in ft_keys:
+                                ft_keys.append(rk)
 
                 # -- data-manager-direct keys --
                 for logical_name, dm_key in unit_def["capex_from_dm"].items():
@@ -692,8 +728,15 @@ class PsCostingManager:
             )
         )
 
+        block_keys = {g.name: g.costing_block_key for g in self.costing_groups}
         for group_name, unit_name, cost_type, suffix in self._unfound_unit_keys:
-            search_term = "{}.{}.{}".format(unit_name, "costing", suffix)
+            if cost_type.startswith("flow"):
+                # flow keys live on the unit itself, not its costing block
+                search_term = "{}.{}".format(unit_name, suffix)
+            else:
+                search_term = "{}.{}.{}".format(
+                    unit_name, block_keys.get(group_name, "costing"), suffix
+                )
             _logger.warning(
                 "  Group '{}', unit '{}', {} key '{}' - no matching keys found.".format(
                     group_name, unit_name, cost_type, suffix
@@ -807,39 +850,98 @@ class PsCostingManager:
 
     @staticmethod
     def _make_return_key(group_name, unit_name, cost_type, suffix, file_key):
-        """Build a unique return key for a discovered cost entry.
+        """Build a return key for a discovered cost entry.
 
-        When the *file_key* contains array indices on or before the unit
-        segment(s) (e.g. ``stage[1].pump`` or ``ROUnits[1]``) those
-        indices are included so that every instance gets a distinct name.
-        Dots in *suffix* are replaced with underscores.
+        The key is ``{group}_{unit path}_{suffix}``, where *unit path* is
+        the full path of the matched unit in *file_key* (minus a leading
+        ``fs``), with brackets and dots replaced by underscores.  Using
+        the full path keeps keys distinct for indexed units (e.g.
+        ``ROUnits[1]``/``ROUnits[2]``) and for same-named units at
+        different locations (e.g. ``train_a.pump``/``train_b.pump``).
         """
         safe_suffix = suffix.replace(".", "_")
         parts = _split_key(file_key)
         unit_end = PsCostingManager._match_unit_segments(parts, unit_name)
         if unit_end is not None:
             path_parts = parts[: unit_end + 1]
-            has_index = any("[" in p for p in path_parts)
-            if has_index:
-                label = ".".join(path_parts)
-                label = label.replace("[", "_").replace("]", "").replace(".", "_")
-                # Strip leading "fs_" prefix for cleanliness
-                if label.startswith("fs_"):
-                    label = label[3:]
-                return "{}_{}".format(label, safe_suffix)
-        safe_unit = unit_name.replace(".", "_").replace("[", "_").replace("]", "")
-        return "{}_{}_{}".format(group_name, safe_unit, safe_suffix)
+            if path_parts and path_parts[0] == "fs" and len(path_parts) > 1:
+                path_parts = path_parts[1:]
+            label = ".".join(path_parts)
+        else:
+            label = unit_name
+        label = label.replace("[", "_").replace("]", "").replace(".", "_")
+        return "{}_{}_{}".format(group_name, label, safe_suffix)
+
+    def _add_discovered_key(self, group_name, unit_name, cost_type, suffix, file_key):
+        """Register a discovered file key under a unique return key.
+
+        Returns the return key.  If the generated key is already used for
+        a *different* file key, a numeric suffix is appended and a
+        warning logged, so no data is silently dropped or double counted.
+        """
+        rk = self._make_return_key(group_name, unit_name, cost_type, suffix, file_key)
+        existing = self._discovered_keys.get(rk)
+        if existing is None or existing == file_key:
+            self._discovered_keys[rk] = file_key
+            return rk
+        n = 2
+        while True:
+            candidate = "{}_{}".format(rk, n)
+            existing = self._discovered_keys.get(candidate)
+            if existing is None or existing == file_key:
+                break
+            n += 1
+        _logger.warning(
+            "Return key '{}' already used for '{}'; registering '{}' as '{}'.".format(
+                rk, self._discovered_keys[rk], file_key, candidate
+            )
+        )
+        self._discovered_keys[candidate] = file_key
+        return candidate
 
     # ------------------------------------------------------------------
     # registration
     # ------------------------------------------------------------------
 
+    def _resolve_file_key(self, candidates, available):
+        """Return the first candidate present in *available*, else None."""
+        for candidate in candidates:
+            if candidate in available:
+                return candidate
+        return None
+
     def _register_parameters(self):
-        """Register global parameters from the costing package."""
+        """Register global parameters from the costing package.
+
+        For each parameter the first candidate file key found in the data
+        is used.  Optional parameters with no matching key are skipped.
+        Required parameters with no matching key are registered under
+        their primary key so the data manager reports them as missing.
+        """
+        available = self._get_all_available_keys()
+        self._skipped_parameters = set()
         for name, pdef in self.costing_package.parameters.items():
             rk = ("costing", name)
+            candidates = pdef.get("file_key_candidates", [pdef["file_key"]])
+            file_key = self._resolve_file_key(candidates, available)
+            if file_key is None:
+                if pdef.get("optional", False):
+                    self._skipped_parameters.add(name)
+                    _logger.info(
+                        "Optional parameter '{}' not found (tried {}); skipping.".format(
+                            name, candidates
+                        )
+                    )
+                    continue
+                file_key = candidates[0]
+            elif file_key != candidates[0]:
+                _logger.info(
+                    "Parameter '{}' resolved to alternate key '{}'.".format(
+                        name, file_key
+                    )
+                )
             self.data_manager.register_data_key(
-                file_key=pdef["file_key"],
+                file_key=file_key,
                 return_key=rk,
                 units=pdef["units"],
                 assign_units=pdef["assign_units"],
@@ -1279,20 +1381,41 @@ class PsCostingManager:
     # ------------------------------------------------------------------
 
     def _register_validation_keys(self):
-        """Register h5 file keys for any validations that need them."""
+        """Resolve validation references and register any h5 file keys.
+
+        Resolved references are stored on this manager (not written back
+        into the costing package), so a package can be reused across
+        managers and data managers.
+        """
+        available = self._get_all_available_keys()
+        self._validation_refs = []
         for vdef in self.costing_package.validations:
-            if vdef["file_key"] is not None and vdef["reference_key"] is None:
+            vref = dict(vdef)
+            if vdef["reference_key"] is None:
+                candidates = vdef.get("file_key_candidates") or _ensure_list(
+                    vdef["file_key"]
+                )
+                file_key = self._resolve_file_key(candidates, available)
+                if file_key is None:
+                    _logger.warning(
+                        "Validation reference for '{}' not found (tried {}); "
+                        "skipping this validation.".format(
+                            vdef["formula_key"], candidates
+                        )
+                    )
+                    continue
                 ref_rk = ("costing", "validation", vdef["formula_key"])
                 self.data_manager.register_data_key(
-                    file_key=vdef["file_key"],
+                    file_key=file_key,
                     return_key=ref_rk,
                 )
-                vdef["reference_key"] = ref_rk
+                vref["reference_key"] = ref_rk
                 _logger.info(
                     "Registered validation reference '{}' → '{}'.".format(
-                        ref_rk, vdef["file_key"]
+                        ref_rk, file_key
                     )
                 )
+            self._validation_refs.append(vref)
 
     def _validate(self, error_on_failure=True):
         """Compare total formula results against reference data.
@@ -1308,11 +1431,11 @@ class PsCostingManager:
         Returns:
             True if all validations pass, False otherwise.
         """
-        if not self.costing_package.validations:
+        if not self._validation_refs:
             return True
 
         all_passed = True
-        for vdef in self.costing_package.validations:
+        for vdef in self._validation_refs:
             formula_key = vdef["formula_key"]
             ref_key = vdef["reference_key"]
             total_rk = ("costing", "total", formula_key)
@@ -1365,7 +1488,14 @@ class PsCostingManager:
                     )
                     formula_passed = False
 
-            if formula_passed:
+            if formula_passed and dirs_tested == 0:
+                _logger.warning(
+                    "Validation for '{}' was NOT performed: no directory had "
+                    "finite values for both '{}' and the reference.".format(
+                        formula_key, total_rk
+                    )
+                )
+            elif formula_passed:
                 _logger.info(
                     "Validation PASSED for '{}' across {} directory(ies) "
                     "(rtol={}).".format(formula_key, dirs_tested, rtol)
@@ -1387,6 +1517,8 @@ class PsCostingManager:
         """Map simple parameter names to their ``("costing", name)`` keys."""
         alias_map = {}
         for name in self.costing_package.parameters:
+            if name in self._skipped_parameters:
+                continue
             alias_map[name] = ("costing", name)
         return alias_map
 

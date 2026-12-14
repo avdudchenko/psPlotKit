@@ -13,9 +13,9 @@ psPlotKit follows a two-layer pipeline:
 ```
 data_manager/              →  data_plotter/
   PsDataImport                 FigureGenerator  (low-level matplotlib wrapper)
-  PsData                       linePlotter, boxPlotter, BreakDownPlotter, MapPlotter
+  PsData                       LinePlotter, BoxPlotter, BreakDownPlotter, MapPlotter
   PsDataManager (dict)         (each plotter consumes a PsDataManager)
-  PsCosting
+  PsCostingManager
 ```
 
 1. **Data Layer** — Import `.h5`/`.json` files, wrap arrays with physical units, manage composite keys, and compute derived quantities.

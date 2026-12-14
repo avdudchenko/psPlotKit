@@ -20,7 +20,6 @@ Example::
 import re
 import numpy as np
 import quantities as qs
-from collections import defaultdict
 from psPlotKit.util.logger import define_logger
 
 __author__ = "Alexander V. Dudchenko "
@@ -408,6 +407,7 @@ class ExpressionKeys:
         self._keys = set()
         self._safe_to_original = {}  # safe_attr  → original key
         self._original_to_safe = {}  # original key → safe_attr
+        self._collided_bases = set()  # bases shared by 2+ keys (suffixed)
 
         if key_names is not None:
             for key in key_names:
@@ -431,29 +431,27 @@ class ExpressionKeys:
         self._keys.add(key)
         base = _sanitize_key_to_attr(key)
 
+        def next_free_suffix():
+            idx = 1
+            while "{}_{}".format(base, idx) in self._safe_to_original:
+                idx += 1
+            return "{}_{}".format(base, idx)
+
         # Check if the base name is already taken
-        if base in self._safe_to_original:
+        if base in self._safe_to_original and base not in self._collided_bases:
             existing_key = self._safe_to_original[base]
             # The existing key had no suffix — now we have a collision.
             # Remove the old mapping and re-add both with numeric suffixes.
             del self._safe_to_original[base]
             del self._original_to_safe[existing_key]
-            colliders = sorted([existing_key, key], key=lambda k: str(k))
-            for i, k in enumerate(colliders, 1):
-                safe = "{}_{}".format(base, i)
+            self._collided_bases.add(base)
+            for k in sorted([existing_key, key], key=lambda k: str(k)):
+                safe = next_free_suffix()
                 self._safe_to_original[safe] = k
                 self._original_to_safe[k] = safe
-        elif any(
-            self._original_to_safe.get(k, "").startswith(base + "_")
-            for k in self._keys
-            if k != key
-        ):
-            # There are already disambiguated entries for this base.
-            # Find the next available numeric suffix.
-            idx = 1
-            while "{}_{}".format(base, idx) in self._safe_to_original:
-                idx += 1
-            safe = "{}_{}".format(base, idx)
+        elif base in self._collided_bases:
+            # Base already disambiguated: take the next free suffix.
+            safe = next_free_suffix()
             self._safe_to_original[safe] = key
             self._original_to_safe[key] = safe
         else:

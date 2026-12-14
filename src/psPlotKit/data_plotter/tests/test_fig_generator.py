@@ -260,6 +260,8 @@ class TestBoxPlotStorage:
         data = [10, 20, 30, 40, 50]
         fig.plot_box(0, data, label="BoxL")
 
+        # the legend proxy must not turn the storage into a BarDataStorage
+        assert isinstance(fig.data_storage, BoxDataStorage)
         assert "BoxL" in fig.data_storage._data
         fig.close()
 

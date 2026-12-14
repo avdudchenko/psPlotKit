@@ -9,10 +9,17 @@ from psPlotKit.data_manager.ps_costing import (
 from psPlotKit.data_manager.ps_data_manager import PsDataManager
 import numpy as np
 import os
+import pytest
 
 _h5_file = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "RO_w_ERD_analysisType_BW_sweep.h5",
+)
+
+# Large fixture excluded from the installed wheel; available in the repository.
+pytestmark = pytest.mark.skipif(
+    not os.path.exists(_h5_file),
+    reason="costing fixture not installed (repository checkout only)",
 )
 
 
@@ -341,3 +348,111 @@ def test_complex():
         np.asarray(ref_lcow)[mask],
         rtol=1e-4,
     )
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for refactor phase 2
+# ---------------------------------------------------------------------------
+
+
+def _ro_pump_groups():
+    RO = PsCostingGroup("RO")
+    RO.add_unit("RO", capex_keys="capital_cost", fixed_opex_keys="fixed_operating_cost")
+    pumps = PsCostingGroup("Pumps")
+    pumps.add_unit(
+        "pump",
+        capex_keys="capital_cost",
+        flow_keys={"electricity": "control_volume.work"},
+    )
+    erd = PsCostingGroup("ERD")
+    erd.add_unit(
+        "ERD",
+        capex_keys="capital_cost",
+        flow_keys={"electricity": "control_volume.work"},
+    )
+    return [RO, pumps, erd]
+
+
+def _total_vs_reference(dm, key="LCOW"):
+    for dkey in dm.directory_keys:
+        total = np.asarray(dm[(*dkey, ("costing", "total", key))].data)
+        ref = np.asarray(dm[(*dkey, ("costing", "validation", key))].data)
+        mask = np.isfinite(total) & np.isfinite(ref)
+        np.testing.assert_allclose(total[mask], ref[mask], rtol=1e-4)
+
+
+def test_build_twice_does_not_double_count():
+    dm = PsDataManager(_h5_file)
+    pkg = WaterTapCostingPackage()
+    pkg.register_product_flow()
+    cm = PsCostingManager(dm, pkg, _ro_pump_groups())
+    cm.build()
+    cm.build()  # previously accumulated keys and doubled every cost
+    _total_vs_reference(dm)
+
+
+def test_package_reuse_still_validates():
+    pkg = WaterTapCostingPackage()
+    pkg.register_product_flow()
+    dm1 = PsDataManager(_h5_file)
+    PsCostingManager(dm1, pkg, _ro_pump_groups()).build()
+    # the package must not have been mutated with a resolved reference key
+    assert all(v["reference_key"] is None for v in pkg.validations)
+    dm2 = PsDataManager(_h5_file)
+    PsCostingManager(dm2, pkg, _ro_pump_groups()).build()
+    # reference data registered and compared on the second data manager too
+    _total_vs_reference(dm2)
+
+
+def test_optional_parameters_skipped_when_absent():
+    pkg = WaterTapCostingPackage()
+    pkg.register_product_flow()
+    pkg.add_parameter("not_in_this_file", optional=True)
+    dm = PsDataManager(_h5_file)
+    cm = PsCostingManager(dm, pkg, _ro_pump_groups())
+    cm.build()
+    assert "not_in_this_file" in cm._skipped_parameters
+    _total_vs_reference(dm)
+
+
+def test_alternate_parameter_name_resolves():
+    """A parameter registered under a missing name falls back to an alternate."""
+    pkg = WaterTapCostingPackage()
+    pkg.register_product_flow()
+    pkg.add_parameter(
+        "utilization_factor", alternate_names=["no_such_name", "utilization_factor"]
+    )
+    pkg._parameters["utilization_factor"]["file_key_candidates"].insert(
+        0, "fs.costing.missing_utilization_factor"
+    )
+    dm = PsDataManager(_h5_file)
+    PsCostingManager(dm, pkg, _ro_pump_groups()).build()
+    _total_vs_reference(dm)
+
+
+def test_register_product_mass_flow_builds():
+    pkg = WaterTapCostingPackage()
+    pkg.register_product_mass_flow()
+    dm = PsDataManager(_h5_file)
+    PsCostingManager(dm, pkg, _ro_pump_groups()).build()
+    dkey = dm.directory_keys[0]
+    lcop = np.asarray(dm[(*dkey, ("costing", "total", "LCOP"))].data)
+    opex = np.asarray(dm[(*dkey, ("costing", "total", "LCOP_opex"))].data)
+    capex = np.asarray(dm[(*dkey, ("costing", "total", "LCOP_capex"))].data)
+    mask = np.isfinite(lcop)
+    assert np.any(mask)
+    # no stray scaling factor: opex + capex must add up to the total
+    np.testing.assert_allclose(opex[mask] + capex[mask], lcop[mask], rtol=1e-8)
+
+
+def test_get_costing_wrapper():
+    dm = PsDataManager(_h5_file)
+    cm = dm.get_costing(_ro_pump_groups())
+    assert isinstance(cm, PsCostingManager)
+    _total_vs_reference(dm)
+
+
+def test_get_costing_rejects_legacy_dict_groups():
+    dm = PsDataManager(_h5_file)
+    with pytest.raises(TypeError, match="PsCostingGroup"):
+        dm.get_costing({"RO": {"units": "ROUnits"}})

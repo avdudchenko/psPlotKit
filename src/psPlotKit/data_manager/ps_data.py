@@ -2,13 +2,21 @@ import numpy as np
 import quantities as qs
 from psPlotKit.util import logger
 import re
-import copy
+import datetime
 
 __author__ = "Alexander V. Dudchenko "
 
 _logger = logger.define_logger(__name__, "PsData", level="INFO")
-import time
-import datetime
+
+# Absolute temperature scales as (scale, offset) such that
+# kelvin = value * scale + offset.  quantities treats degC/degF as pure
+# scale factors (temperature differences), so absolute conversions between
+# these units are handled explicitly.
+_TEMPERATURE_SCALES = {
+    "K": (1.0, 0.0),
+    "degC": (1.0, 273.15),
+    "degF": (5.0 / 9.0, 273.15 - 32.0 * 5.0 / 9.0),
+}
 
 
 class CustomUnits:
@@ -50,9 +58,9 @@ class PsData:
         access data as follows
 
         PsData.data - return raw numpy array
-        PsData.data_with_units - return np array with units (also available as .udata for backwards compatibility)
+        PsData.data_with_units - return np array with units
         PsData.data_feasible - returns only feasible data
-        PsData.raw_data_with_units - returns raw data with units (also available as .uraw_data for backwards compatibility)
+        PsData.raw_data_with_units - returns raw data with units
 
         to convert units
         PsData.convert_units('new_unit')
@@ -81,9 +89,12 @@ class PsData:
         if isinstance(data_array, list):
             try:
                 data_array = np.array(data_array, dtype=float)
-            except:
+            except (ValueError, TypeError):
                 data_array = np.array(data_array, dtype=str)
                 self.data_is_numbers = False
+        elif not isinstance(data_array, np.ndarray):
+            # scalars and other array-likes
+            data_array = np.asarray(data_array)
         self.raw_data = data_array.copy()
         self.data = data_array.copy()
         self.feasible_indexes = feasible_indexes
@@ -123,8 +134,8 @@ class PsData:
 
         if filter type is not supported or found, skipes filtering without warnings enable debug log to see
         errors"""
-        if feasible_only:
-            if self.raw_data.shape == self.feasible_indexes.shape:
+        if feasible_only and self.feasible_indexes is not None:
+            if self.raw_data.shape == np.shape(self.feasible_indexes):
                 self.data = self.raw_data.copy()[self.feasible_indexes]
                 self._raw_data = self._original_data.copy()[self.feasible_indexes]
                 self._assign_units()
@@ -133,14 +144,18 @@ class PsData:
                 self.data = self.raw_data.copy()
                 try:
                     self.data = self._take_along(self.data, user_filter.data)
-                except:
-                    pass
+                except (IndexError, ValueError, TypeError) as exc:
+                    _logger.debug(
+                        "2D filter not applied to {}: {}".format(self.data_key, exc)
+                    )
 
                 self._raw_data = self._original_data.copy()
                 try:
                     self._raw_data = self._take_along(self._raw_data, user_filter.data)
-                except:
-                    pass
+                except (IndexError, ValueError, TypeError) as exc:
+                    _logger.debug(
+                        "2D filter not applied to raw {}: {}".format(self.data_key, exc)
+                    )
                 self._assign_units()
             elif user_filter.filter_type == "1D":
                 self.data = self.raw_data.copy()[user_filter.data]
@@ -149,7 +164,8 @@ class PsData:
             else:
                 _logger.debug(
                     "User filter not found type:{} data shape {}".format(
-                        user_filter.filter_type, user_filter.filter_data_shape
+                        user_filter.filter_type,
+                        getattr(user_filter, "data_shape", None),
                     )
                 )
 
@@ -194,8 +210,11 @@ class PsData:
         raise type(error)(msg) from error
 
     def _assign_units(self, manual_conversion=1):
-        if self.data_is_numbers:
+        if self.data_is_numbers and manual_conversion != 1:
+            # scale raw data too, so masking (which rebuilds data from
+            # raw_data) keeps the conversion
             self.data = self.data * manual_conversion
+            self.raw_data = self.raw_data * manual_conversion
         qsunits = self._get_qs_unit()
         try:
             self.data_with_units = qs.Quantity(self.data.copy(), qsunits)
@@ -205,57 +224,28 @@ class PsData:
             self._raise_unit_error(e, "assign units", requested_units=self.sunits)
         self.set_label()
 
-    @property
-    def udata(self):
-        """Backwards-compatible alias for data_with_units."""
-        return self.data_with_units
-
-    @udata.setter
-    def udata(self, value):
-        self.data_with_units = value
-
-    @property
-    def uraw_data(self):
-        """Backwards-compatible alias for raw_data_with_units."""
-        return self.raw_data_with_units
-
-    @uraw_data.setter
-    def uraw_data(self, value):
-        self.raw_data_with_units = value
-
     def set_label(self, label=None):
         if label != None:
             self.data_label = label
-        units = self.sunits
-        if "**" in self.sunits:
-            uf = units.split("/")
-            for i, u in enumerate(uf):
-                if "**" in u:
-                    u_t = u.replace("**", "^")
-                    uf[i] = "${}$".format(u_t)
-                if u == "USD":
-                    uf[i] = "$\$$"
-                elif u == "kUSD":
-                    uf[i] = "k$\$$"
-                elif u == "MUSD":
-                    uf[i] = "M$\$$"
-
-            units = "/".join(uf)
         if "dimensionless" in self.sunits:
-            units = "-"
-        self.mpl_units = units
+            self.mpl_units = "-"
+            return
+        currency = {"USD": r"$\$$", "kUSD": r"k$\$$", "MUSD": r"M$\$$"}
+        uf = self.sunits.split("/")
+        for i, u in enumerate(uf):
+            if u in currency:
+                uf[i] = currency[u]
+            elif "**" in u:
+                uf[i] = "${}$".format(u.replace("**", "^"))
+        self.mpl_units = "/".join(uf)
 
     def _get_qs_unit(self):
-        if self.sunits not in self.custom_units:
-            try:
-                qsunits = self.sunits
-            except LookupError:
-                # _logger.info("created custom unit {}".format(self.sunits))
-                self.custom_units[self.sunits] = qs.UnitQuantity(self.sunits)
-                qsunits = self.custom_units[self.sunits]
-        else:
-            qsunits = self.custom_units[self.sunits]
-        return qsunits
+        """Return the custom unit object for custom units, else the unit string.
+
+        Unknown unit strings are resolved (and rejected) by quantities when
+        the Quantity is created.
+        """
+        return self.custom_units.get(self.sunits, self.sunits)
 
     def _convert_string_unit(self, units):
         if units is None or units == "-":
@@ -272,7 +262,6 @@ class PsData:
         #
         # (?<![A-Za-z0-9_]) — not preceded by an alphanumeric or _
         # (?![A-Za-z0-9_])  — not followed  by an alphanumeric or _
-        _u = units
         _LB = r"(?<![A-Za-z0-9_])"  # look-behind boundary
         _LA = r"(?![A-Za-z0-9_])"  # look-ahead  boundary
 
@@ -299,7 +288,6 @@ class PsData:
 
         # sec → s (whole-token only, won't match "second")
         units = re.sub(_LB + r"sec" + _LA, "s", units)
-        # print("units after conversion: {} -> {}".format(_u, units))
         return units
 
     def set_data(self, data):
@@ -307,18 +295,31 @@ class PsData:
         self.raw_data = data
 
     def to_units(self, new_units):
+        """Convert data to *new_units* (in place) and return self.
+
+        Conversions between absolute temperature units (K, degC/°C, degF)
+        apply the scale offset; quantities alone would treat them as
+        temperature differences.
+        """
         converted_units = self._convert_string_unit(new_units)
         old_sunits = self.sunits
         self.sunits = converted_units
         qsunits = self._get_qs_unit()
+        source_temp = str(self.data_with_units.dimensionality)
         try:
-            if new_units == "degC" and str(self.data_with_units.units) == "1.0 K":
-                self.data_with_units = qs.Quantity(
-                    self.data_with_units.magnitude[:] - 273.15, new_units
+            if (
+                source_temp in _TEMPERATURE_SCALES
+                and converted_units in _TEMPERATURE_SCALES
+            ):
+                self.data_with_units = self._convert_temperature(
+                    self.data_with_units, source_temp, converted_units
+                )
+                self.raw_data_with_units = self._convert_temperature(
+                    self.raw_data_with_units, source_temp, converted_units
                 )
             else:
                 self.data_with_units = self.data_with_units.rescale(qsunits)
-            self.raw_data_with_units = self.raw_data_with_units.rescale(qsunits)
+                self.raw_data_with_units = self.raw_data_with_units.rescale(qsunits)
         except (ValueError, LookupError) as e:
             self.sunits = old_sunits
             self._raise_unit_error(e, "convert units", requested_units=new_units)
@@ -326,6 +327,14 @@ class PsData:
         self.raw_data = self.raw_data_with_units.magnitude
         self.set_label()
         return self
+
+    @staticmethod
+    def _convert_temperature(quantity, source, target):
+        """Convert an absolute temperature Quantity between K/degC/degF."""
+        s_scale, s_offset = _TEMPERATURE_SCALES[source]
+        t_scale, t_offset = _TEMPERATURE_SCALES[target]
+        kelvin = np.asarray(quantity.magnitude) * s_scale + s_offset
+        return qs.Quantity((kelvin - t_offset) / t_scale, target)
 
     def assign_units(self, assigned_units, manual_conversion_factor=1):
         self.sunits = self._convert_string_unit(assigned_units)
