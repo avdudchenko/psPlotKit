@@ -1351,6 +1351,26 @@ class TestRefactorPhase3Manager:
             dm[("d", "normalized_data", "x")].data, [-0.5, 0.0, 1.0]
         )
 
+    def test_normalize_data_directory_label_same_as_key(self):
+        # each parameter swept in a directory named after it
+        dm = PsDataManager()
+        sweep = ("sweep", "membrane_cost")
+        dm.add_data(sweep, "membrane_cost", np.array([10.0, 20.0, 30.0]))
+        dm.add_data(sweep, "LCOW", np.array([0.9, 1.0, 1.1]))
+        dm.normalize_data({"membrane_cost": 20}, related_keys=["LCOW"])
+        dm.normalize_data({"membrane_cost": 20}, related_keys=["LCOW"])  # rerun
+        norm = ("sweep", "membrane_cost", "normalized_data")
+        np.testing.assert_allclose(dm[norm + ("membrane_cost",)].data, [-50, 0, 50])
+        np.testing.assert_allclose(dm[norm + ("LCOW",)].data, [-10, 0, 10])
+        assert len(dm) == 4
+
+    def test_normalize_data_plain_keys(self):
+        dm = PsDataManager()
+        dm.add_data(None, "x", np.array([1.0, 2.0, 4.0]))
+        dm.add_data(None, "y", np.array([2.0, 4.0, 8.0]))
+        dm.normalize_data({"x": 2.0}, norm_units="dimensionless", related_keys="y")
+        np.testing.assert_allclose(dm[("normalized_data", "y")].data, [-0.5, 0.0, 1.0])
+
     def test_eval_function_does_not_convert_stored_data(self):
         dm = PsDataManager()
         dm.add_data("d", "length", PsData("length", "t", [1.0, 2.0], "m"))

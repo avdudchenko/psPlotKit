@@ -582,12 +582,20 @@ class PsDataManager(dict):
             if isinstance(related_keys, (str, tuple)):
                 related_keys = [related_keys]
         for key, base_value in base_value_dict.items():
-            select_key = self.select_data([key], exact_keys=True)
+            # Only keys whose *data key* is ``key``: a directory label with the
+            # same name (common when each parameter is swept in its own
+            # directory) must not select the other data in that directory.
+            # Previously normalized results are skipped.
+            select_key = [
+                skey
+                for skey in list(self.keys())
+                if (skey[-1] if isinstance(skey, tuple) else skey) == key
+                and not (isinstance(skey, tuple) and self.normalized_data in skey[:-1])
+            ]
             for skey in select_key:
                 data = self[skey].data
                 norm_data = (data - base_value) / base_value
-                base_skey = list(skey)
-                base_skey.remove(key)
+                base_skey = list(skey[:-1]) if isinstance(skey, tuple) else []
                 norm_base_skey = base_skey[:]
                 norm_base_skey.append(self.normalized_data)
                 self.add_data(
@@ -610,7 +618,9 @@ class PsDataManager(dict):
                             )
                         )
                         nearest_idxs = get_nearest_vals(data, base_value)
-                        related_data = self.get_data(base_skey, related_key).data
+                        related_data = self.get_data(
+                            base_skey or None, related_key
+                        ).data
 
                         xp = data[nearest_idxs]
 
@@ -639,7 +649,9 @@ class PsDataManager(dict):
                                 "Could not interpolate as base_value is outside of input range"
                             )
                     elif len(idx) == 1:
-                        related_data = self.get_data(base_skey, related_key).data
+                        related_data = self.get_data(
+                            base_skey or None, related_key
+                        ).data
                         norm_related_data = (
                             related_data - related_data[idx]
                         ) / related_data[idx]

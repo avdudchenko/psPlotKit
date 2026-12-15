@@ -402,6 +402,72 @@ def test_box_plotter_without_axis_options(tmp_path):
     assert len(bp.ylabels) == 2
 
 
+def _bar_span(box):
+    return box["bottom"], box["bottom"] + box["x_value"]
+
+
+@pytest.mark.parametrize(
+    "sweep, expected",
+    [
+        (np.linspace(-20, 20, 5), (-2.0, 2.0)),  # symmetric: was (-20, 20)
+        (np.linspace(-10, 30, 5), (-1.0, 1.0)),  # asymmetric: read at +/-10
+    ],
+)
+def test_tornado_bar_spans_output_change(sweep, expected):
+    dm = PsDataManager()
+    dm.add_data("d", "param", sweep)
+    dm.add_data("d", "LCOW", 0.1 * sweep)
+    bp = BoxPlotter(dm, show_fig=False)
+    bp.plot_tornado_plot(xdata="LCOW", ydata=["param"], generate_plot=False)
+    (box,) = bp.boxes.values()
+    np.testing.assert_allclose(_bar_span(box), expected)
+
+
+def test_tornado_max_delta_reads_output_at_given_change():
+    dm = PsDataManager()
+    sweep = np.linspace(-20, 20, 5)
+    dm.add_data("d", "param", sweep)
+    dm.add_data("d", "LCOW", 0.1 * sweep)
+    bp = BoxPlotter(dm, show_fig=False)
+    bp.define_index_labels({"param": {"label": "P", "max_delta": 10}})
+    bp.plot_tornado_plot(xdata="LCOW", ydata=["param"], generate_plot=False)
+    np.testing.assert_allclose(_bar_span(bp.boxes["P"]), (-1.0, 1.0))
+
+
+def test_tornado_matches_whole_labels_not_substrings(tmp_path):
+    dm = PsDataManager()
+    sweep = np.linspace(-10, 30, 5)
+    for name, slope in [("cost", 0.1), ("membrane_cost", 0.5)]:
+        dm.add_data(name, name, sweep)
+        dm.add_data(name, "LCOW", slope * sweep)
+    labels = {"membrane_cost": {"label": "Membrane"}, "cost": {"label": "Cost"}}
+    bp = BoxPlotter(dm, save_location=str(tmp_path), save_name="t", show_fig=False)
+    bp.define_index_labels(labels)
+    # used to also draw membrane_cost and its LCOW, then crash on tick labels
+    bp.plot_tornado_plot(xdata="LCOW", ydata=["cost"])
+    assert list(bp.boxes) == ["Cost"]
+    np.testing.assert_allclose(_bar_span(bp.boxes["Cost"]), (-1.0, 1.0))
+
+
+def test_tornado_on_normalized_data_with_matching_directory_names():
+    dm = PsDataManager()
+    for name, base, slope in [("membrane_cost", 20.0, 0.2), ("elec_cost", 0.1, 0.4)]:
+        vals = base * np.array([0.8, 0.9, 1.0, 1.1, 1.2])
+        dm.add_data(name, name, vals)
+        dm.add_data(name, "LCOW", 1 + slope * (vals - base) / base)
+        dm.normalize_data({name: base}, related_keys=["LCOW"])
+    dm.select_data(["normalized_data"])
+    bp = BoxPlotter(dm.get_selected_data(), show_fig=False)
+    bp.define_index_labels(
+        {"membrane_cost": {"label": "Membrane"}, "elec_cost": {"label": "Elec"}}
+    )
+    bp.plot_tornado_plot(
+        xdata="LCOW", ydata=["membrane_cost", "elec_cost"], generate_plot=False
+    )
+    np.testing.assert_allclose(_bar_span(bp.boxes["Membrane"]), (-4.0, 4.0))
+    np.testing.assert_allclose(_bar_span(bp.boxes["Elec"]), (-8.0, 8.0))
+
+
 def test_map_plotter_smoke(tmp_path):
     dm = PsDataManager()
     x, y, z = _grid()

@@ -89,60 +89,74 @@ class BoxPlotter:
         else:
             self.line_colors = line_color_list
 
-    def _get_data(self, data, key):
-        data_keys = []
-        data_list = []
-        for dkey, data in data.items():
-            if key in dkey:
-
-                if isinstance(dkey, tuple):
-                    skeys = []
-                    for k in dkey:
-                        if k != key:
-                            skeys.append(k)
-                else:
-                    skeys = [dkey]
-
-                data_keys.append(tuple(skeys))
-                data_list.append(data)
-        return data_keys, data_list
-
     def _get_axis_label(self, label, units):
         return "{} ({})".format(label, units)
 
+    @staticmethod
+    def _key_elements(key):
+        """All labels in a data key, including those inside tuple directory
+        labels such as ``("erd_type", "pressure_exchanger")``."""
+        if not isinstance(key, tuple):
+            return {key}
+        elements = set()
+        for k in key:
+            if isinstance(k, tuple):
+                elements.update(k)
+            elements.add(k)
+        return elements
+
+    @staticmethod
+    def _data_key(key):
+        return key[-1] if isinstance(key, tuple) else key
+
     def _get_ydata(self, selected_keys, ydata):
+        """Keys whose data key is ``ydata``. A list/tuple ``ydata`` instead
+        selects keys that contain every one of its labels (exact match)."""
         ykey_data = []
         for skey in selected_keys:
-            if isinstance(ydata, list) or isinstance(ydata, tuple):
-                all_test = all(str(ykey) in str(skey) for ykey in ydata)
-            else:
-                all_test = ydata in str(skey)
-            if all_test:
+            if self._test_key_in_key(ydata, skey, data_key_only=True):
                 ykey_data.append(skey)
         return ykey_data
 
     def _replace_key(self, skey, xdata):
+        if not isinstance(skey, tuple):
+            return xdata
         dir_key = list(skey)
         dir_key[-1] = xdata
         return tuple(dir_key)
 
-    def check_key_in_dir(self, udir, key):
-        for d in udir:
-            if isinstance(d, str):
-                if d == key:
-                    return True
-            else:
-                for di in d:
-                    if key == di:
-                        return True
-        return False
-
-    def _test_key_in_key(self, test_key, key):
+    def _test_key_in_key(self, test_key, key, data_key_only=False):
+        """Exact label matching (no substrings). A str ``test_key`` matches
+        the data key when ``data_key_only`` is set, otherwise any label in
+        ``key``; a list/tuple must have every label present in ``key``."""
         if isinstance(test_key, (list, tuple)):
-            all_test = all(str(yk) in str(key) for yk in test_key)
-        else:
-            all_test = str(test_key) in str(key)
-        return all_test
+            elements = self._key_elements(key)
+            return all(tk in elements for tk in test_key)
+        if data_key_only:
+            return self._data_key(key) == test_key
+        return test_key in self._key_elements(key)
+
+    def _match_index_label(self, skey):
+        """Options from ``define_index_labels`` for ``skey``. An entry naming
+        the data key wins over one naming another label in the key."""
+        matched = None
+        for key, opts in self.data_index_to_label.items():
+            if self._test_key_in_key(key, skey, data_key_only=True):
+                return opts
+            if matched is None and self._test_key_in_key(key, skey):
+                matched = opts
+        return matched
+
+    def _default_label(self, skey, ydata):
+        # first label of the key, minus any ydata labels
+        sk = skey[0] if isinstance(skey, tuple) else skey
+        if not isinstance(sk, tuple):
+            return sk
+        ylabels = ydata if isinstance(ydata, (list, tuple)) else [ydata]
+        label = [s for s in sk if s not in ylabels]
+        if len(label) == 1:
+            return label[0]
+        return " ".join(map(str, label))
 
     def _get_group_options(self, selected_keys, xdata, ydata):
         self.box_groups = {}
@@ -151,116 +165,69 @@ class BoxPlotter:
         box_index = 0
         for ykey in ydata:
             for skey in self._get_ydata(selected_keys, ykey):
-                for sk in skey:
-                    if self._test_key_in_key(ykey, skey):
-                        _label = None
-                        max_delta = None
-                        for key in self.data_index_to_label:
+                _label = None
+                max_delta = None
+                index_opts = self._match_index_label(skey)
+                if index_opts is not None:
+                    _label = index_opts.get("label")
+                    if index_opts.get("position") is not None:
+                        box_index = index_opts["position"]
+                    if index_opts.get("max_delta") is not None:
+                        max_delta = index_opts["max_delta"]
+                if _label is None:
+                    _label = self._default_label(skey, ydata)
 
-                            if self._test_key_in_key(key, skey):  #    key in skey:
-                                _label = self.data_index_to_label[key]["label"]
-                                if (
-                                    self.data_index_to_label[key].get("position")
-                                    != None
-                                ):
-                                    box_index = self.data_index_to_label[key].get(
-                                        "position"
-                                    )
-                                if (
-                                    self.data_index_to_label[key].get("max_delta")
-                                    != None
-                                ):
-                                    max_delta = self.data_index_to_label[key].get(
-                                        "max_delta"
-                                    )
-                        if _label is None:
-                            if isinstance(sk, tuple):
-                                _label = list(sk)[:]
-                                if isinstance(ydata, list) or isinstance(ydata, tuple):
-                                    for yd in ydata:
-                                        if yd in _label:
-                                            _label.remove(yd)
+                plot_label = _label
+                cur_box = {}
+                raw_ydata = self.selected_data[skey]
+                raw_xdata = self.selected_data[self._replace_key(skey, xdata)]
+                y_vals = np.asarray(raw_ydata.data, dtype=float)
+                x_vals = np.asarray(raw_xdata.data, dtype=float)
+                finite = np.isfinite(y_vals) & np.isfinite(x_vals)
+                y_vals, x_vals = y_vals[finite], x_vals[finite]
+                # Read the output (x) at +/- mx of the parameter change (y).
+                # Without max_delta, use the smaller sweep extent so both
+                # sides are compared at an equal parameter change.
+                if max_delta is not None:
+                    mx = abs(max_delta)
+                else:
+                    mx = min(abs(np.min(y_vals)), abs(np.max(y_vals)))
+                # np.interp needs increasing sample points
+                order = np.argsort(y_vals)
+                min_delta, max_delta = np.interp(
+                    [-mx, mx], y_vals[order], x_vals[order]
+                )
+                _order = np.argsort([min_delta, max_delta])
+                cur_box["reversed"] = bool(_order[0] > _order[1])
+                cur_box["x_pos"] = box_index
+                self.box_positions.append(box_index)
+                vals = np.array([min_delta, max_delta])[_order]
+                cur_box["x_value"] = vals[1] - vals[0]
+                cur_box["bottom"] = vals[0]
+                cur_box["width"] = 0.9
+                if self.xunit is None:
+                    self.xunit = raw_xdata.mpl_units
+                if self.xdata_label is None:
+                    self.xdata_label = raw_xdata.data_label
+                if self.yunit is None:
+                    self.yunit = raw_ydata.mpl_units
+                if self.ydata_label is None:
+                    self.ydata_label = raw_ydata.data_label
 
-                                else:
-                                    if ydata in _label:
-                                        _label.remove(ydata)
-                                if len(_label) == 1:
-                                    _label = _label[0]
-                                if isinstance(_label, str) == False:
-                                    _label = " ".join(map(str, _label))
+                if self.line_groups != {}:
+                    for g_key in self.line_groups:
+                        if self._test_key_in_key(g_key, skey):
+                            _label = tuple([g_key, _label])
+                            if "color" in self.line_groups[g_key]:
+                                cur_box["color"] = self.line_groups[g_key]["color"]
                             else:
-                                _label = sk
-
-                        plot_label = _label
-                        cur_box = {}
-                        raw_ydata = self.selected_data[skey]
-                        raw_xdata = self.selected_data[self._replace_key(skey, xdata)]
-                        min_range, max_range = np.min(raw_ydata.data), np.max(
-                            raw_ydata.data
-                        )
-
-                        if (
-                            abs(abs(min_range) - abs(max_range))
-                            > np.max(raw_ydata.data) / 100
-                        ) or max_delta is not None:
-
-                            if max_delta is not None:
-                                mx = max_delta
-                            else:
-                                mx = np.min([abs(min_range), abs(max_range)])
-                            # np.interp needs increasing sample points
-                            y_vals = np.asarray(raw_ydata.data, dtype=float)
-                            x_vals = np.asarray(raw_xdata.data, dtype=float)
-                            order = np.argsort(y_vals)
-                            min_delta, max_delta = np.interp(
-                                [-mx, mx], y_vals[order], x_vals[order]
-                            )
-                        else:
-                            min_delta, max_delta = np.min(min_range), np.max(max_range)
-                        _order = np.argsort([min_delta, max_delta])
-                        if _order[0] > _order[1]:
-                            cur_box["reversed"] = True
-                        else:
-                            cur_box["reversed"] = False
-                        cur_box["x_pos"] = box_index
-                        self.box_positions.append(box_index)
-                        vals = np.array([min_delta, max_delta])[_order]
-                        cur_box["x_value"] = vals[1] - vals[0]
-                        cur_box["bottom"] = vals[0]
-                        cur_box["width"] = 0.9
-                        if self.xunit == None:
-                            self.xunit = raw_xdata.mpl_units
-                        if self.xdata_label == None:
-                            self.xdata_label = raw_xdata.data_label
-                        if self.yunit == None:
-                            self.yunit = raw_ydata.mpl_units
-                        if self.ydata_label == None:
-                            self.ydata_label = raw_ydata.data_label
-                        # if opts != None:
-                        #     for key, val in opts.items():
-                        #         cur_line[key] = val
-
-                        if self.line_groups != {}:
-
-                            for g_key in self.line_groups:
-                                if g_key in str(skey):
-                                    _label = tuple([g_key, _label])
-                                    if "color" in self.line_groups[g_key]:
-                                        cur_box["color"] = self.line_groups[g_key][
-                                            "color"
-                                        ]
-                                    else:
-                                        cur_box["color"] = self._get_color(g_key)
-                        else:
-                            cur_box["color"] = self._get_color(
-                                plot_label, single_group=True
-                            )
-                            if cur_box.get("marker") == None:
-                                cur_box["marker"] = "o"
-                        # cur_box["label"] = plot_label
-                        self.boxes[_label] = cur_box
-                        box_index += 1
-                        break
+                                cur_box["color"] = self._get_color(g_key)
+                else:
+                    cur_box["color"] = self._get_color(plot_label, single_group=True)
+                    if cur_box.get("marker") is None:
+                        cur_box["marker"] = "o"
+                self.boxes[_label] = cur_box
+                box_index += 1
 
     def plot_tornado_plot(
         self, xdata, ydata, axis_options=None, generate_plot=True, fig_options=None
