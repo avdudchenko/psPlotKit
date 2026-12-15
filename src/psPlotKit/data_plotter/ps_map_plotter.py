@@ -1,6 +1,5 @@
-from psPlotKit.data_plotter.fig_generator import figureGenerator
+from psPlotKit.data_plotter.fig_generator import FigureGenerator
 from psPlotKit.util.util_funcs import create_save_location
-from psPlotKit.data_plotter.ps_line_plotter import linePlotter
 import numpy as np
 
 from psPlotKit.util import logger
@@ -52,20 +51,16 @@ class MapPlotter:
         self.zdata = self.PsData.get_data(data_dir, zdata)
 
         if zlevels is None:
+            # ignore NaN values (e.g. infeasible sweep points)
             self.zlevels = np.linspace(
-                np.min(self.zdata.data), np.max(self.zdata.data), 5
+                np.nanmin(self.zdata.data), np.nanmax(self.zdata.data), 5
             )
         else:
             self.zlevels = zlevels
         self.index = 0
-        if axis_options is None:
-            self.axis_options = {}
-        else:
-            self.axis_options = axis_options
-        if plot_options is None:
-            self.plot_options = {}
-        else:
-            self.plot_options = plot_options
+        # copy so the caller's dicts are not modified
+        self.axis_options = dict(axis_options) if axis_options else {}
+        self.plot_options = dict(plot_options) if plot_options else {}
         if self.axis_options.get("xlabel") == None:
             self.axis_options["xlabel"] = self._get_axis_label(
                 self.xdata.data_label, self.xdata.mpl_units
@@ -84,24 +79,19 @@ class MapPlotter:
 
         self.plot_imported_data(fig_options)
 
+        self.zformat = zformat
         if generate_plot:
             self.generate_figure(zformat)
 
-        if self.save_name is not None:
-            self.fig.save(self.save_location, self.save_name)
-
-        if self.show_fig:
-            self.fig.show()
-
-        self.fig.close()
-
     def plot_imported_data(self, opts):
-        if opts is not None:
-            self.fig = figureGenerator(**opts)
-            self.fig.init_figure(**opts)
+        opts = dict(opts) if opts else {}
+        if "fig_object" in opts:
+            self.fig = opts["fig_object"]
+            self._owns_fig = False
         else:
-            self.fig = figureGenerator()
-            self.fig.init_figure()
+            self.fig = FigureGenerator(**opts)
+            self.fig.init_figure(**opts)
+            self._owns_fig = True
 
         self.fig.plot_map(
             xdata=self.xdata.data,
@@ -110,11 +100,27 @@ class MapPlotter:
             build_map=True,
             vmin=min(self.zlevels),
             vmax=max(self.zlevels),
-            **self.plot_options
+            **self.plot_options,
         )
 
-    def generate_figure(self, zformat=1):
+    def generate_figure(self, zformat=None):
+        """Add the colorbar and axis labels, then save/show/close.
+
+        A figure passed in via ``fig_options={"fig_object": ...}`` is not
+        closed.
+        """
+        if zformat is None:
+            zformat = getattr(self, "zformat", 1)
         self.fig.add_colorbar(
             self.axis_options["zlabel"], zticks=self.zlevels, zformat=zformat
         )
         self.fig.set_axis_ticklabels(**self.axis_options)
+
+        if self.save_name is not None:
+            self.fig.save(self.save_location, self.save_name)
+
+        if self.show_fig:
+            self.fig.show()
+
+        if getattr(self, "_owns_fig", True):
+            self.fig.close()

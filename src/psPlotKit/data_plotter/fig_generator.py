@@ -1,9 +1,10 @@
 import os
 import csv
-import yaml
 import matplotlib
 import matplotlib.pyplot as plt
+import matplotlib.text
 import matplotlib.patheffects as PathEffects
+import matplotlib.patches as mpatches
 import numpy as np
 import sigfig
 from decimal import Decimal
@@ -34,6 +35,48 @@ import copy
 from matplotlib import cm
 
 _logger = define_logger(__name__, "FigureGenerator", level="INFO")
+
+
+class _SharedAxisLabel(matplotlib.text.Text):
+    """Figure-level axis label that follows a grid of subplots.
+
+    The position is recomputed on every draw from the current subplot layout,
+    so the label stays centered on the grid and clear of the tick labels even
+    after later layout changes (e.g. a shared legend adjusting the margins).
+    """
+
+    def __init__(self, axes, axis, pad, **kwargs):
+        super().__init__(**kwargs)
+        self._shared_axes = axes
+        self._shared_axis = axis
+        self._shared_pad = pad
+
+    def _update_shared_position(self, renderer):
+        figure = self.get_figure()
+        to_fig = figure.transFigure.inverted()
+        panels = [axis.get_position() for axis in self._shared_axes]
+        boxes = [
+            axis.get_tightbbox(renderer).transformed(to_fig)
+            for axis in self._shared_axes
+        ]
+        fig_width, fig_height = figure.get_size_inches()
+        if self._shared_axis == "x":
+            x = (min(p.x0 for p in panels) + max(p.x1 for p in panels)) / 2
+            y = min(b.y0 for b in boxes) - self._shared_pad / 72 / fig_height
+        else:
+            x = min(b.x0 for b in boxes) - self._shared_pad / 72 / fig_width
+            y = (min(p.y0 for p in panels) + max(p.y1 for p in panels)) / 2
+        self.set_transform(figure.transFigure)
+        self.set_position((x, y))
+
+    def get_window_extent(self, renderer=None, dpi=None):
+        if renderer is not None and self.get_figure() is not None:
+            self._update_shared_position(renderer)
+        return super().get_window_extent(renderer, dpi)
+
+    def draw(self, renderer):
+        self._update_shared_position(renderer)
+        super().draw(renderer)
 
 
 class PlotOptions:
@@ -299,8 +342,10 @@ class FigureGenerator:
             label_size=label_size,
             svg_font_setting=svg_font_setting,
         )
+        self.label_size = label_size
         self.colormaps = colormap
         self.map_mode = False
+        self._map_axes = set()  # axes holding a map (line overlays remap)
         self.contour_mode = False
         self.box_mode = False
         self.map_x_width = None
@@ -312,7 +357,12 @@ class FigureGenerator:
         self.file_name = file_name
         self.figure_description = figure_description
         self.twinx, self.twiny = False, False
+        self._twin_axes = {}
         self._auto_labels = {"x": None, "y": None, "z": None}
+        self._custom_xticklabels = {}
+        self._custom_yticklabels = {}
+        self._legend_proxies = []
+        self._subplot_legend_labels = []
 
     @staticmethod
     def get_plot_options_manager():
@@ -389,7 +439,9 @@ class FigureGenerator:
             Colors and ScalarMappable tuple if return_map, else the colormap object.
         """
         map_object = matplotlib.colormaps.get_cmap(map_name)
-        colors = map_object(list(range(num_samples)))
+        # sample evenly across the whole colormap (integer inputs would index
+        # the first few LUT entries only)
+        colors = map_object(np.linspace(0, 1, num_samples))
         self.colorMaps[map_name] = colors
         self.colormaps = map_name
         if return_map:
@@ -434,8 +486,11 @@ class FigureGenerator:
             panel_size: Optional (width, height) in inches for each panel.
                 If set, overall figure size becomes
                 ``(panel_width * ncols, panel_height * nrows)``.
-            twinx: If True, create a twin x-axis.
-            twiny: If True, create a twin y-axis.
+            twinx: If True, add a second y-axis on the right that shares the
+                x-axis (matplotlib ``ax.twinx()``). It is ``ax_idx=1``.
+            twiny: If True, add a second x-axis on top that shares the
+                y-axis (matplotlib ``ax.twiny()``). It is ``ax_idx=1``, or
+                ``ax_idx=2`` when ``twinx`` is also set.
             grid: If set, overrides ncols and enables shared y-axis.
             subplot_adjust: Horizontal spacing between subplots.
             wspace: Width space between subplots.
@@ -446,13 +501,17 @@ class FigureGenerator:
         if panel_shape is not None:
             nrows, ncols = panel_shape
         if grid is not None:
-            sharey = True
+            sharey = "row"
             ncols = grid
         if panel_size is not None:
             panel_width, panel_height = panel_size
             width = panel_width * ncols
             height = panel_height * nrows
         self.projection = projection
+        if sharex is True:
+            sharex = "col"
+        if sharey is True:
+            sharey = "row"
         if projection == None:
             self.mode_3d = False
             self.fig, self.ax = plt.subplots(
@@ -476,20 +535,37 @@ class FigureGenerator:
         self.idx_totals = (nrows, ncols)
         self.sharex = sharex
         self.sharey = sharey
+        # reset per-figure state so re-initialising (e.g. 2x2 then 1x1) works
+        self.twinx, self.twiny = False, False
+        self.map_mode = False
+        self._map_axes = set()
         if nrows == 1 and ncols == 1:
             self.ax = [self.ax]
+            self.current_color_index = [0]
         elif nrows > 1 and ncols > 1:
             self.current_color_index = np.zeros((nrows, ncols))
         else:
-            self.current_color_index = []
-            for ax in self.ax:
-                self.current_color_index.append(0)
-        if twinx:
-            self.ax = [self.ax[0], self.ax[0].twiny()]
-            self.twinx = True
-        if twiny:
-            self.ax = [self.ax[0], self.ax[0].twinx()]
-            self.twiny = True
+            self.current_color_index = [0 for _ in self.ax]
+        # Same naming as matplotlib: twinx shares x and adds a y-axis on the
+        # right, twiny shares y and adds an x-axis on top. Twin axes are
+        # appended after the base axis in that order.
+        self._twin_axes = {}
+        if twinx or twiny:
+            if nrows * ncols != 1:
+                raise ValueError(
+                    "twinx/twiny are only supported for single-panel figures"
+                )
+            base_ax = self.ax[0]
+            self.ax = [base_ax]
+            if twinx:
+                self.ax.append(base_ax.twinx())
+                self._twin_axes[len(self.ax) - 1] = "twinx"
+                self.twinx = True
+            if twiny:
+                self.ax.append(base_ax.twiny())
+                self._twin_axes[len(self.ax) - 1] = "twiny"
+                self.twiny = True
+            self.current_color_index = [0 for _ in self.ax]
 
         # Default subplot spacing policy:
         # - shared axes: keep panels close.
@@ -498,11 +574,11 @@ class FigureGenerator:
         auto_hspace = None
         if not constrained_layout:
             if sharey and ncols > 1 and wspace is None and subplot_adjust is None:
-                auto_wspace = 0.05
+                auto_wspace = 0.075
             elif not sharey and ncols > 1 and wspace is None and subplot_adjust is None:
                 auto_wspace = 0.35
             if sharex and nrows > 1 and hspace is None:
-                auto_hspace = 0.05
+                auto_hspace = 0.075
             elif not sharex and nrows > 1 and hspace is None:
                 auto_hspace = 0.45
 
@@ -593,6 +669,72 @@ class FigureGenerator:
         else:
             for axis in self.ax:
                 yield axis
+
+    def _ax_grid_position(self, ax_idx):
+        """Return the (row, col) grid position of an axis selection.
+
+        Handles 1-D layouts (n x 1 and 1 x n), where the axes are stored as a
+        flat list and ``_normalize_ax_idx`` returns a plain integer, as well as
+        axes objects passed in directly.
+
+        Returns:
+            (row, col) tuple, or None if the position cannot be determined.
+        """
+        nrows, ncols = self.idx_totals
+        norm_idx = self._normalize_ax_idx(ax_idx)
+        if isinstance(norm_idx, tuple):
+            return int(norm_idx[0]), int(norm_idx[1])
+        if isinstance(norm_idx, (int, np.integer)):
+            if ncols == 1:
+                return int(norm_idx), 0
+            if nrows == 1:
+                return 0, int(norm_idx)
+            return int(norm_idx) // ncols, int(norm_idx) % ncols
+        # An axes object was passed in; ask matplotlib where it lives.
+        get_spec = getattr(norm_idx, "get_subplotspec", None)
+        if get_spec is not None:
+            spec = get_spec()
+            if spec is not None:
+                return spec.rowspan.stop - 1, spec.colspan.start
+        return None
+
+    def _is_bottom_row(self, ax_idx):
+        """Return True if the axis is in the bottom row of a shared-x layout."""
+        if self.sharex not in (True, "all", "col"):
+            return True
+        if self.idx_totals[0] <= 1:
+            return True
+        position = self._ax_grid_position(ax_idx)
+        if position is None:
+            return True
+        return position[0] == self.idx_totals[0] - 1
+
+    def _is_leftmost_col(self, ax_idx):
+        """Return True if the axis is in the leftmost column of a shared-y layout."""
+        if self.sharey not in (True, "all", "row"):
+            return True
+        if self.idx_totals[1] <= 1:
+            return True
+        position = self._ax_grid_position(ax_idx)
+        if position is None:
+            return True
+        return position[1] == 0
+
+    def _mark_custom_xticklabels(self, ax_idx):
+        """Record that custom x tick labels have been set for this axis."""
+        self._custom_xticklabels[self._normalize_ax_idx(ax_idx)] = True
+
+    def _mark_custom_yticklabels(self, ax_idx):
+        """Record that custom y tick labels have been set for this axis."""
+        self._custom_yticklabels[self._normalize_ax_idx(ax_idx)] = True
+
+    def _has_custom_xticklabels(self, ax_idx):
+        """Return True if custom x tick labels were set for this axis."""
+        return self._normalize_ax_idx(ax_idx) in self._custom_xticklabels
+
+    def _has_custom_yticklabels(self, ax_idx):
+        """Return True if custom y tick labels were set for this axis."""
+        return self._normalize_ax_idx(ax_idx) in self._custom_yticklabels
 
     def get_color(self, ax, val_update=0):
         """Get the current color index for the given axis and optionally advance it.
@@ -731,6 +873,7 @@ class FigureGenerator:
         linewidth=1,
         label=None,
         hatch=None,
+        hatchcolor=None,
         clip_on=True,
         save_label=None,
         alpha=1,
@@ -748,6 +891,9 @@ class FigureGenerator:
             ax_idx: Axis index to plot on.
             label: Legend label.
             save_label: Key for storing plotted data; defaults to label.
+            hatch: Hatch pattern string (e.g. ``"//"``, ``"xx"``, ``".."``).
+            hatchcolor: Color of the hatch lines. If None, the hatch uses
+                ``edgecolor`` (matplotlib default behavior).
             alpha: Fill transparency (0-1).
         """
         self._capture_psdata_label(xdata, "x")
@@ -761,31 +907,40 @@ class FigureGenerator:
             self.get_color(ax_idx, 1)
         elif isinstance(color, int):
             color = self.colorMaps[self.colormaps][color]
+        # Use facecolor (not color) so the hatch is not drawn in the fill
+        # color; matplotlib>=3.10 derives hatchcolor from ``color``.
+        hatch_kwargs = {}
+        if hatchcolor is not None:
+            hatch_kwargs["hatchcolor"] = hatchcolor
+        # Preserve legacy behavior: no edgecolor means edge matches fill.
+        area_edgecolor = color if edgecolor is None else edgecolor
         if y2data is not None:
             self.get_axis(ax_idx).fill_between(
                 xdata,
                 ydata,
                 y2=y2data,
-                color=color,
-                edgecolor=edgecolor,
+                facecolor=color,
+                edgecolor=area_edgecolor,
                 hatch=hatch,
                 linewidth=linewidth,
                 zorder=zorder,
                 clip_on=clip_on,
                 alpha=alpha,
+                **hatch_kwargs,
             )
         if x2data is not None:
             self.get_axis(ax_idx).fill_betweenx(
                 ydata,
                 xdata,
                 x2=x2data,
-                color=color,
-                edgecolor=edgecolor,
+                facecolor=color,
+                edgecolor=area_edgecolor,
                 hatch=hatch,
                 linewidth=linewidth,
                 zorder=zorder,
                 clip_on=clip_on,
                 alpha=alpha,
+                **hatch_kwargs,
             )
         if edgecolor is None:
             edgecolor = "black"
@@ -793,7 +948,7 @@ class FigureGenerator:
             [],
             [],
             y2=0,
-            color=color,
+            facecolor=color,
             edgecolor=edgecolor,
             hatch=hatch,
             linewidth=1,
@@ -801,6 +956,7 @@ class FigureGenerator:
             zorder=zorder,
             clip_on=clip_on,
             alpha=alpha,
+            **hatch_kwargs,
         )
 
     def plot_line(
@@ -853,7 +1009,8 @@ class FigureGenerator:
             sort_idx = np.argsort(xdata)
             xdata = np.array(xdata)[sort_idx]
             ydata = np.array(ydata)[sort_idx]
-        if self.map_mode:
+        # only remap lines drawn on an axis that holds a map
+        if self.map_mode and self._normalize_ax_idx(ax_idx) in self._map_axes:
             try:
                 xdata = self.map_func_x(xdata)
                 ydata = self.map_func_y(ydata)
@@ -873,6 +1030,16 @@ class FigureGenerator:
                 zorder=zorder,
                 markersize=markersize,
             )
+            if marker_dict is None:
+                # default: one marker style per unique overlay value
+                default_markers = ["o", "s", "^", "D", "v", "P", "X", "*", "<", ">"]
+                unique_values = np.unique(
+                    np.asarray(marker_overlay)[np.isfinite(marker_overlay)]
+                )
+                marker_dict = {
+                    value: default_markers[i % len(default_markers)]
+                    for i, value in enumerate(unique_values)
+                }
             for i, (value, marker) in enumerate(marker_dict.items()):
                 plot_range = np.where(marker_overlay == value)[0]
 
@@ -915,7 +1082,7 @@ class FigureGenerator:
             if self.data_storage is not None and isinstance(
                 self.data_storage, LineDataStorage
             ):
-                self.data_storage.register_data(save_label, xdata, ydata)
+                self.data_storage.register_data(save_label, xdata, ydata, ax_idx=ax_idx)
 
     def plot_scatter(
         self,
@@ -965,6 +1132,7 @@ class FigureGenerator:
         xdata = self._unwrap_psdata(xdata)
         ydata = self._unwrap_psdata(ydata)
         zdata = self._unwrap_psdata(zdata)
+        cmap = self.colorMaps["color_map"]
         if self.projection == None:
             if zdata is None:
                 if color is None:
@@ -972,15 +1140,17 @@ class FigureGenerator:
                     self.get_color(ax_idx, 1)
             else:
                 if digitize_levels is not None:
-                    zdata = self.digitize_map(zdata, digitize_levels)
-
+                    zdata, vmin, vmax = self.digitize_map(zdata, digitize_levels, None)
+                    cmap = self.digitized_cmap
+                else:
+                    self.digitized = False
                 color = zdata
 
             self.colorFig = self.get_axis(ax_idx).scatter(
                 xdata,
                 ydata,
                 c=color,
-                cmap=self.colorMaps["color_map"],
+                cmap=cmap,
                 label=label,
                 s=marker_size,
                 ls=ls,
@@ -1072,7 +1242,7 @@ class FigureGenerator:
             if self.data_storage is not None and isinstance(
                 self.data_storage, LineDataStorage
             ):
-                self.data_storage.register_data(save_label, xdata, ydata)
+                self.data_storage.register_data(save_label, xdata, ydata, ax_idx=ax_idx)
 
     def plot_errorbar(
         self,
@@ -1107,6 +1277,7 @@ class FigureGenerator:
             label: Legend label.
             marker: Marker style.
             markersize: Marker size in points.
+            vmin, vmax: Unused; accepted for backwards compatibility.
             ecolor: Error bar color.
             elinewidth: Error bar line width.
             capsize: Error bar cap size.
@@ -1139,8 +1310,6 @@ class FigureGenerator:
             capsize=capsize,
             capthick=capthick,
             ls=ls,
-            vmin=vmin,
-            vmax=vmax,
             zorder=zorder,
         )
 
@@ -1152,7 +1321,7 @@ class FigureGenerator:
                 self.data_storage, ErrorBarDataStorage
             ):
                 self.data_storage.register_data(
-                    save_label, xdata, ydata, xerr=xerr, yerr=yerr
+                    save_label, xdata, ydata, xerr=xerr, yerr=yerr, ax_idx=ax_idx
                 )
 
     def plot_cdf(
@@ -1214,7 +1383,15 @@ class FigureGenerator:
             if norm:
                 norm_sum = np.max(counts)
                 counts = counts / norm_sum
-            self.plot_line(binedges[1:], counts, color=color, label=label)
+            self.plot_line(
+                binedges[1:],
+                counts,
+                color=color,
+                label=label,
+                ls=ls,
+                lw=lw,
+                ax_idx=ax_idx,
+            )
         else:
             self.get_axis(ax_idx).hist(
                 data,
@@ -1265,7 +1442,7 @@ class FigureGenerator:
         self.get_axis(ax_idx).boxplot(
             data,
             positions=[position],
-            vert=vertical,
+            orientation="vertical" if vertical else "horizontal",
             whis=whiskers,
             showfliers=showfliers,
             patch_artist=True,
@@ -1274,10 +1451,21 @@ class FigureGenerator:
             boxprops=dict(facecolor=color, hatch=hatch, color="black"),
         )
         if label is not None:
-            self.plot_bar([0], [0], color=color, hatch=hatch, label=label)
+            # Legend proxy on the same axis.  add_artist() does not affect the
+            # data limits, and nothing is logged to the data storage.
+            proxy = mpatches.Rectangle(
+                (0, 0),
+                0,
+                0,
+                facecolor=color,
+                edgecolor="black",
+                hatch=hatch,
+                label=label,
+            )
+            self.get_axis(ax_idx).add_artist(proxy)
 
         if log_data:
-            self.percentiles = np.percentile(
+            self.percentiles = np.nanpercentile(
                 data, [whiskers[0], 25, 50, 75, whiskers[1]]
             )
             self._init_data_storage(BoxDataStorage)
@@ -1323,9 +1511,10 @@ class FigureGenerator:
         z = np.array(z)
         if z.ndim == 1:
             for i, iz in enumerate(z):
-                ix = np.where(abs(x[i] - np.array(x_uniqu)) < 1e-5)[0]
-                iy = np.where(abs(y[i] - np.array(y_uniqu)) < 1e-5)[0]
+                ix = np.where(abs(x[i] - np.array(x_uniqu)) < 1e-8)[0]
+                iy = np.where(abs(y[i] - np.array(y_uniqu)) < 1e-8)[0]
                 z_map[iy, ix] = iz
+                # print(x[i], y[i], iz)
         else:
             z_map = z
         return z_map, x_uniqu, y_uniqu
@@ -1411,9 +1600,7 @@ class FigureGenerator:
         y = np.array(range(input_map.shape[0]))
 
         xx, yy = np.array(np.meshgrid(x, y))
-        return ax.contour(
-            xx, yy, input_map, levels, colors=colors, norm=norm, zlevel=12
-        )
+        return ax.contour(xx, yy, input_map, levels, colors=colors, norm=norm)
 
     def plot_linear_contours(self, ax, input_map, x, y, levels, upscale):
         """Plot contour lines using linear polynomial fits.
@@ -1496,41 +1683,42 @@ class FigureGenerator:
         cs.changed()
         return cs
 
-    def digitize_map(self, map_data, levels, colors):
-        """Discretize map data into level bins and assign colormap colors.
+    def digitize_map(self, map_data, levels, colors, eps=1e-8):
+        """Discretize data into level bins and build a matching colormap.
+
+        Bin ``i`` holds values in ``[levels[i], levels[i + 1])``; the last
+        bin also includes ``levels[-1]``.  Values below ``levels[0]`` or
+        above ``levels[-1]`` are placed in the first/last bin, and NaN
+        values are preserved.
+
+        The discrete colormap is stored on ``self.digitized_cmap`` (the
+        figure's ``colorMaps["color_map"]`` is not modified) and
+        ``self.digitized`` is set so :meth:`add_colorbar` places ticks at
+        the bin edges.
 
         Args:
             map_data: Data array to digitize.
-            levels: Bin boundary values.
-            colors: Colors for each bin; auto-generated from colormap if None.
+            levels: Bin boundary values (``n + 1`` values for ``n`` bins).
+            colors: Colors for each bin; sampled from the current colormap
+                if None.
+            eps: Unused; kept for backwards compatibility.
 
         Returns:
-            Tuple of (vmin, vmax) for the digitized data range.
+            Tuple of (indexed_data, vmin, vmax) where indexed_data holds the
+            bin index of each value and (vmin, vmax) = (0, n).
         """
-        for i, lu in enumerate(levels[1:]):
-            lb, ub = levels[i], levels[i + 1]
-            average_level = i
-            if len(map_data.shape) == 1:
-                idx = np.where((map_data < ub) & (map_data > lb))[0]
-                map_data[idx] = average_level
-            else:
-                for m in map_data:
-                    idx = np.where((m < ub) & (m > lb))[0]
-                    m[idx] = average_level
+        map_data = np.asarray(map_data, dtype=float)
+        n_bins = len(levels) - 1
+        indexed_map_data = np.digitize(map_data, levels[1:-1]).astype(float)
+        indexed_map_data[np.isnan(map_data)] = np.nan
         if colors is None:
-            _colors = []
-            for l, _ in enumerate(levels[1:]):
-                _colors.append(
-                    matplotlib.colormaps.get_cmap(self.colorMaps["color_map"])(
-                        l / (len(levels) - 1)
-                    )
-                )
+            base_cmap = matplotlib.colormaps.get_cmap(self.colorMaps["color_map"])
+            _colors = [base_cmap(l / n_bins) for l in range(n_bins)]
         else:
             _colors = colors
-        self.colorMaps["color_map"] = ListedColormap(_colors)
-
+        self.digitized_cmap = ListedColormap(_colors)
         self.digitized = True
-        return 0, i + 1
+        return indexed_map_data, 0, n_bins
 
     def plot_map(
         self,
@@ -1590,6 +1778,7 @@ class FigureGenerator:
         zdata = self._unwrap_psdata(zdata)
         zoverlay = self._unwrap_psdata(zoverlay)
         self.map_mode = True
+        self._map_axes.add(self._normalize_ax_idx(ax_idx))
         datax, datay = None, None
         if build_map:
             map_data, datax, datay = self.build_map_data(
@@ -1622,8 +1811,14 @@ class FigureGenerator:
         if vmin is None and vmax is None:
             vmin = np.nanmin(map_data)
             vmax = np.nanmax(map_data)
+        cmap = self.colorMaps["color_map"]
         if digitize_levels is not None:
-            vmin, vmax = self.digitize_map(map_data, digitize_levels, digitize_colors)
+            map_data, vmin, vmax = self.digitize_map(
+                map_data, digitize_levels, digitize_colors
+            )
+            cmap = self.digitized_cmap
+        else:
+            self.digitized = False
 
         if zscale == "log":
             norm = LogNorm(vmin=vmin, vmax=vmax)
@@ -1637,18 +1832,25 @@ class FigureGenerator:
             map_data,
             vmin=vmin,
             vmax=vmax,
-            cmap=self.colorMaps["color_map"],
+            cmap=cmap,
             aspect=aspect,
             origin="upper",
             norm=norm,
         )
         if text and map_data.size < 200:
+            # normalise through the image's own norm so log scales and
+            # partially specified limits work
+            img_norm = self.colorFig.norm
             for r, row in enumerate(map_data):
                 for c, value in enumerate(row):
-                    if value < ((vmax - vmin) / 2 + vmin):
-                        text_color = "white"
+                    if text_color == "auto":
+                        try:
+                            frac = float(img_norm(value))
+                        except (ValueError, TypeError):
+                            frac = np.nan
+                        cell_text_color = "white" if frac < 0.5 else "black"
                     else:
-                        text_color = "black"
+                        cell_text_color = text_color
                     if str(value) != "nan":
                         if sig_figs_text == "auto":
                             if abs(value) >= 10:
@@ -1665,15 +1867,133 @@ class FigureGenerator:
                             self.format_value(value, sig_figs),
                             ha="center",
                             va="center",
-                            color=text_color,
+                            color=cell_text_color,
                             fontsize=textfontsize,
                         )
         self._init_data_storage(MapDataStorage)
         if self.data_storage is not None and isinstance(
             self.data_storage, MapDataStorage
         ):
-            self.data_storage.register_data(datax, datay, map_data)
-        print(self.data_storage)
+            self.data_storage.register_data(
+                datax, datay, map_data, label=label, ax_idx=ax_idx
+            )
+
+    def outline_region(
+        self,
+        xdata,
+        ydata,
+        zdata,
+        ax_idx=0,
+        color="black",
+        linewidth=1.5,
+        label=None,
+        fill=False,
+        hatch=None,
+        threshold=1,
+        **kwargs,
+    ):
+        """Outline a region on top of a ``plot_map`` using a binary mask.
+
+        The region mask is provided in the same format as ``plot_map``:
+        ``xdata``, ``ydata``, and ``zdata`` arrays.  Pixels where ``zdata``
+        equals ``threshold`` are treated as inside the region and will be
+        outlined.  Pixels where ``zdata`` is ``None`` or ``NaN`` are treated
+        as background.
+
+        Args:
+            xdata: X-coordinate array (same format as ``plot_map``).
+            ydata: Y-coordinate array (same format as ``plot_map``).
+            zdata: Region mask array. Values equal to ``threshold`` define
+                the region to outline.
+            ax_idx: Axis index to draw the outline on.
+            color: Outline and hatch color.
+            linewidth: Outline thickness in points.
+            label: Legend label for the outlined region.
+            fill: If True and ``hatch`` is not set, fill the region with a
+                transparent solid color.
+            hatch: Hatch pattern string. When set, the region is filled with
+                the hatch pattern in ``color``, regardless of ``fill``.
+            threshold: Value in ``zdata`` that marks the region boundary.
+            **kwargs: Additional keyword arguments forwarded to
+                ``Axes.contour`` / ``Axes.contourf``.
+
+        Returns:
+            The matplotlib ``ContourSet`` for the outline.
+        """
+        xdata = self._unwrap_psdata(xdata)
+        ydata = self._unwrap_psdata(ydata)
+        zdata = self._unwrap_psdata(zdata)
+
+        map_data, _, _ = self.build_map_data(xdata, ydata, zdata)
+
+        # Build binary mask: 1 where zdata == threshold, 0 elsewhere.
+        # build_map_data propagates None/NaN through the grid.
+        mask = np.where(np.isnan(map_data), 0, np.where(map_data == threshold, 1, 0))
+
+        x = np.arange(map_data.shape[1])
+        y = np.arange(map_data.shape[0])
+        xx, yy = np.meshgrid(x, y)
+
+        ax = self.get_axis(ax_idx)
+
+        if hatch is not None:
+            try:
+                existing = len(ax.collections)
+                cs_hatch = ax.contourf(
+                    xx,
+                    yy,
+                    mask,
+                    levels=[0.5, 1.5],
+                    colors=["none"],
+                    hatches=[hatch],
+                    extend="neither",
+                    **kwargs,
+                )
+                for coll in ax.collections[existing:]:
+                    coll.set_hatch(hatch)
+                    coll.set_edgecolor(color)
+                    coll.set_linewidth(0.5)
+            except ValueError as e:
+                _logger.warning(
+                    "Failed to apply hatch pattern '%s': %s",
+                    hatch,
+                    e,
+                )
+        elif fill:
+            ax.contourf(
+                xx,
+                yy,
+                mask,
+                levels=[0.5, 1.5],
+                colors=[color],
+                alpha=0.2,
+                **kwargs,
+            )
+
+        cs = ax.contour(
+            xx,
+            yy,
+            mask,
+            levels=[0.5],
+            colors=[color],
+            linewidths=[linewidth],
+            **kwargs,
+        )
+
+        if label is not None:
+            proxy = mpatches.Rectangle(
+                (0, 0),
+                1,
+                1,
+                facecolor="none",
+                edgecolor=color,
+                linewidth=linewidth,
+                hatch=hatch if hatch is not None else None,
+            )
+            proxy.set_label(label)
+            self._legend_proxies.append(proxy)
+
+        return cs
 
     def gen_map_function(self, axisdata, scale="linear"):
         """Generate a mapping function from data values to pixel indices.
@@ -1752,6 +2072,8 @@ class FigureGenerator:
         set_aspect="auto",
         xscale="interp",
         yscale="interp",
+        xticklabel_colors=None,
+        yticklabel_colors=None,
         **kwargs,
     ):
         """Set custom tick labels and positions for map or categorical axes.
@@ -1773,6 +2095,12 @@ class FigureGenerator:
             yformat: Format specification for y tick labels.
             xscale: Scale for x-axis map function ('interp', 'linear', 'log').
             yscale: Scale for y-axis map function ('interp', 'linear', 'log').
+            xticklabel_colors: Optional dict mapping x tick label text to a
+                matplotlib color string. Matching tick labels are colored
+                individually; unmatched labels keep the default color.
+            yticklabel_colors: Optional dict mapping y tick label text to a
+                matplotlib color string. Matching tick labels are colored
+                individually; unmatched labels keep the default color.
         """
         if xticklabels is not None:
             if rotate == False:
@@ -1815,7 +2143,7 @@ class FigureGenerator:
 
             if xformat is not None:
                 xticklabels = self.format_ticks(xticklabels, xformat)
-            self.get_axis(ax_idx).set_xticklabels(
+            xtick_texts = self.get_axis(ax_idx).set_xticklabels(
                 xticklabels,
                 rotation=angle,
                 ha=ha,
@@ -1823,6 +2151,13 @@ class FigureGenerator:
                 rotation_mode=rotation_mode,
                 fontsize=fontsize,
             )
+            if xticklabel_colors is not None and xtick_texts:
+                for text in xtick_texts:
+                    label = text.get_text()
+                    if label and label in xticklabel_colors:
+                        text.set_color(xticklabel_colors[label])
+            if xticklabels is not None:
+                self._mark_custom_xticklabels(ax_idx)
 
         if yticklabels is not None:
             if rotate == False:
@@ -1862,7 +2197,7 @@ class FigureGenerator:
                 self.get_axis(ax_idx).set_yticks(yticks)
             if yformat is not None:
                 yticklabels = self.format_ticks(yticklabels, yformat)
-            self.get_axis(ax_idx).set_yticklabels(
+            ytick_texts = self.get_axis(ax_idx).set_yticklabels(
                 yticklabels,
                 rotation=angle,
                 ha=ha,
@@ -1870,17 +2205,117 @@ class FigureGenerator:
                 rotation_mode=rotation_mode,
                 fontsize=fontsize,
             )
+            if yticklabel_colors is not None and ytick_texts:
+                for text in ytick_texts:
+                    label = text.get_text()
+                    if label and label in yticklabel_colors:
+                        text.set_color(yticklabel_colors[label])
+            if yticklabels is not None:
+                self._mark_custom_yticklabels(ax_idx)
         if xlabel is not None:
             xlabel = self._resolve_auto_label(xlabel, "x")
-            self.get_axis(ax_idx).set_xlabel(xlabel, labelpad=xlabelpad)
+            if self._is_bottom_row(ax_idx):
+                self.get_axis(ax_idx).set_xlabel(xlabel, labelpad=xlabelpad)
+            else:
+                # Shared x-axis: only the bottom row carries the label.
+                self.get_axis(ax_idx).set_xlabel("")
             if self.data_storage is not None:
                 self.data_storage.update_labels(xlabel=xlabel)
         if ylabel is not None:
             ylabel = self._resolve_auto_label(ylabel, "y")
-            self.get_axis(ax_idx).set_ylabel(ylabel, labelpad=ylabelpad)
+            if self._is_leftmost_col(ax_idx):
+                self.get_axis(ax_idx).set_ylabel(ylabel, labelpad=ylabelpad)
+            else:
+                # Shared y-axis: only the leftmost column carries the label.
+                self.get_axis(ax_idx).set_ylabel("")
             if self.data_storage is not None:
                 self.data_storage.update_labels(ylabel=ylabel)
         self.get_axis(ax_idx).set_aspect(set_aspect)
+
+    def add_panel_label(
+        self,
+        text,
+        ax_idx=0,
+        position="left",
+        fontsize=None,
+        bold=False,
+        x_pad=0.005,
+        y_pad=0.005,
+        va="top",
+        ha="left",
+        color="black",
+        zorder=100,
+        **kwargs,
+    ):
+        """Add a text label inside the top-left or top-right of a panel, or above it.
+
+        Useful for marking sub-panel identifiers such as ``"Figure A"``.
+
+        Args:
+            text: Label text to render.
+            ax_idx: Axis index to annotate.
+            position: One of ``"left"``, ``"right"``, ``"above left"``, or
+                ``"above right"``. ``"left"``/``"right"`` place the text
+                inside the panel at the top-left/top-right. ``"above left"``
+                /``"above right"`` place the text just above the panel box,
+                aligned to the left/right respectively.
+            fontsize: Font size in points. Defaults to the current label
+                size if omitted.
+            bold: If True, render the text in bold weight.
+            x_pad: Horizontal padding in axes coordinates.
+            y_pad: Vertical padding in axes coordinates. For ``"left"`` and
+                ``"right"`` this is the distance from the bottom edge inside
+                the panel; pass a larger value such as ``0.98`` to place the
+                text near the top. For ``"above left"`` and ``"above right"``
+                this is the distance above the panel box; the default small
+                value places the label just above the axes spine.
+            va: Vertical alignment of the text.
+            ha: Horizontal alignment of the text.
+            color: Text color.
+            zorder: Drawing order for the text.
+            **kwargs: Additional keyword arguments forwarded to
+                ``Axes.text``.
+        """
+        ax = self.get_axis(ax_idx)
+        if position == "left":
+            ha = "left"
+            x = x_pad
+            y = y_pad
+        elif position == "right":
+            ha = "right"
+            x = 1 - x_pad
+            y = y_pad
+        elif position == "above left":
+            ha = "left"
+            x = x_pad
+            y = 1 + y_pad
+            va = "bottom"
+        elif position == "above right":
+            ha = "right"
+            x = 1 - x_pad
+            y = 1 + y_pad
+            va = "bottom"
+        else:
+            raise ValueError(
+                "position must be 'left', 'right', 'above left', or 'above right'"
+            )
+        if fontsize is None:
+            fontsize = self.label_size if hasattr(self, "label_size") else 12
+        weight = "bold" if bold else "normal"
+        ax.text(
+            x,
+            y,
+            text,
+            transform=ax.transAxes,
+            fontsize=fontsize,
+            color=color,
+            va=va,
+            ha=ha,
+            weight=weight,
+            zorder=zorder,
+            **kwargs,
+        )
+        return self
 
     def set_fig_label(
         self, xlabel=None, ylabel=None, x_pad=-0.04, y_pad=0.05, label_size=12
@@ -1916,36 +2351,48 @@ class FigureGenerator:
                 fontsize=label_size,
             )
 
-    def auto_gen_lims(self, data_stream):
-        """Compute min and max across all plotted data for a given data stream.
+    def auto_gen_lims(self, data_stream, ax_idx=None):
+        """Compute min and max of the plotted data for a given data stream.
 
         Args:
             data_stream: Key name in plotted data dicts (e.g., 'datax', 'datay').
+            ax_idx: If given, only data drawn on this axis is used (data
+                registered without an axis is always included).
 
         Returns:
-            Tuple of (min_value, max_value).
+            Tuple of (min_value, max_value), ignoring NaN values.
         """
         # Map legacy key names to data_storage key names
         _stream_map = {"datax": "x", "datay": "y", "dataz": "z"}
         key = _stream_map.get(data_stream, data_stream)
+        target = None if ax_idx is None else self._normalize_ax_idx(ax_idx)
+
+        def _on_axis(entry):
+            entry_ax = entry.get("ax_idx")
+            if target is None or entry_ax is None:
+                return True
+            return self._normalize_ax_idx(entry_ax) == target
 
         data = []
         if self.data_storage is not None and self.data_storage._data:
-            storage_data = self.data_storage._data
             if isinstance(self.data_storage, (LineDataStorage, ErrorBarDataStorage)):
-                for series_label, series in storage_data.items():
-                    if key in series and len(series[key]) > 0:
-                        data += list(series[key])
+                for series in self.data_storage._data.values():
+                    if key in series and len(series[key]) > 0 and _on_axis(series):
+                        data.append(np.asarray(series[key], dtype=float).ravel())
             elif isinstance(self.data_storage, MapDataStorage):
-                if key in storage_data and len(storage_data[key]) > 0:
-                    arr = np.asarray(storage_data[key])
-                    data += list(arr.flatten())
+                maps = getattr(self.data_storage, "_maps", None) or [
+                    self.data_storage._data
+                ]
+                for m in maps:
+                    if key in m and len(m[key]) > 0 and _on_axis(m):
+                        data.append(np.asarray(m[key], dtype=float).ravel())
 
-        if not data:
+        if data:
+            data = np.concatenate(data)
+            data = data[np.isfinite(data)]
+        if len(data) == 0:
             raise ValueError("No data available for '{}'".format(data_stream))
-        v_min = min(data)
-        v_max = max(data)
-        return v_min, v_max
+        return float(np.min(data)), float(np.max(data))
 
     def set_axis(
         self,
@@ -2025,17 +2472,25 @@ class FigureGenerator:
             self.get_axis(ax_idx).set_zticks(zticks)
             if zlims is None:
                 self.get_axis(ax_idx).set_zlim(zticks[0], zticks[-1])
-        if yticks is None and ylims is None:
+        if (
+            yticks is None
+            and ylims is None
+            and not self._has_custom_yticklabels(ax_idx)
+        ):
             try:
-                ylims = self.auto_gen_lims("datay")
+                ylims = self.auto_gen_lims("datay", ax_idx=ax_idx)
                 yticks = np.linspace(ylims[0], ylims[1], default_yticks)
                 self.get_axis(ax_idx).set_yticks(yticks)
                 self.get_axis(ax_idx).set_ylim(yticks[0], yticks[-1])
             except (ValueError, KeyError):
                 _logger.warning("Failed to auto-generate y-axis ticks")
-        if xticks is None and xlims is None:
+        if (
+            xticks is None
+            and xlims is None
+            and not self._has_custom_xticklabels(ax_idx)
+        ):
             try:
-                xlims = self.auto_gen_lims("datax")
+                xlims = self.auto_gen_lims("datax", ax_idx=ax_idx)
                 xticks = np.linspace(xlims[0], xlims[1], default_xticks)
                 self.get_axis(ax_idx).set_xticks(np.array(xticks))
                 self.get_axis(ax_idx).set_xlim(xticks[0], xticks[-1])
@@ -2043,41 +2498,34 @@ class FigureGenerator:
                 _logger.warning("Failed to auto-generate x-axis ticks")
 
         if xscale is not None:
-            self.get_axis(ax_idx).set_xscale(xscale)
-            if xformat == "fixed":
-                self.get_axis(ax_idx).xaxis.set_major_locator(
-                    ticker.FixedLocator(xticks)
-                )
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
-                    ticker.ScalarFormatter()
-                )
-
-                self.get_axis(ax_idx).xaxis.set_minor_locator(ticker.NullLocator())
-                self.get_axis(ax_idx).xaxis.set_minor_formatter(ticker.NullFormatter())
+            ax = self.get_axis(ax_idx)
+            ax.set_xscale(xscale)
+            # fixed major ticks and log minor ticks only make sense on a log
+            # axis (matches the y-axis behaviour)
+            if xscale == "log" and xformat == "fixed" and xticks is not None:
+                ax.xaxis.set_major_locator(ticker.FixedLocator(xticks))
+                ax.xaxis.set_major_formatter(ticker.ScalarFormatter())
+                ax.xaxis.set_minor_formatter(ticker.NullFormatter())
             if xformat == "scalar":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
-                    ticker.ScalarFormatter()
-                )
+                ax.xaxis.set_major_formatter(ticker.ScalarFormatter())
             if xformat == "g":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
+                ax.xaxis.set_major_formatter(
                     ticker.FuncFormatter(lambda x, _: "{:g}".format(x))
                 )
-
             if xformat == "10":
-                self.get_axis(ax_idx).xaxis.set_major_formatter(
+                ax.xaxis.set_major_formatter(
                     ticker.FuncFormatter(
                         lambda x, pos: (
                             "{{:.{:1d}f}}".format(int(np.maximum(-np.log10(x), 0)))
                         ).format(x)
                     )
                 )
-            self.get_axis(ax_idx).xaxis.set_minor_locator(
-                ticker.LogLocator(numticks=999, subs="auto")
-            )
+            if xscale == "log":
+                ax.xaxis.set_minor_locator(ticker.LogLocator(numticks=999, subs="auto"))
         if yscale is not None:
             self.get_axis(ax_idx).set_yscale(yscale)
             if yscale == "log" and format_ticks:
-                if yformat == "fixed":
+                if yformat == "fixed" and yticks is not None:
                     self.get_axis(ax_idx).yaxis.set_major_locator(
                         ticker.FixedLocator(yticks)
                     )
@@ -2109,16 +2557,24 @@ class FigureGenerator:
                 )
         if xlabel is not None:
             xlabel = self._resolve_auto_label(xlabel, "x")
-            self.get_axis(ax_idx).set_xlabel(
-                xlabel, labelpad=xlabelpad, rotation=xlabelrotate
-            )
+            if self._is_bottom_row(ax_idx):
+                self.get_axis(ax_idx).set_xlabel(
+                    xlabel, labelpad=xlabelpad, rotation=xlabelrotate
+                )
+            else:
+                # Shared x-axis: only the bottom row carries the label.
+                self.get_axis(ax_idx).set_xlabel("")
             if self.data_storage is not None:
                 self.data_storage.update_labels(xlabel=xlabel)
         if ylabel is not None:
             ylabel = self._resolve_auto_label(ylabel, "y")
-            self.get_axis(ax_idx).set_ylabel(
-                ylabel, labelpad=ylabelpad, rotation=ylabelrotate
-            )
+            if self._is_leftmost_col(ax_idx):
+                self.get_axis(ax_idx).set_ylabel(
+                    ylabel, labelpad=ylabelpad, rotation=ylabelrotate
+                )
+            else:
+                # Shared y-axis: only the leftmost column carries the label.
+                self.get_axis(ax_idx).set_ylabel("")
             if self.data_storage is not None:
                 self.data_storage.update_labels(ylabel=ylabel)
         if zlabel is not None and self.mode_3d:
@@ -2131,18 +2587,181 @@ class FigureGenerator:
         self.get_axis(ax_idx).set_aspect(set_aspect)
         if xaxiscolor is not None:
             self.get_axis(ax_idx).xaxis.label.set_color(xaxiscolor)
-            self.get_axis(ax_idx).tick_params(axis="x", colors=xaxiscolor)
-            if self.twinx and ax_idx == 1:
+            if not self._has_custom_xticklabels(ax_idx):
+                self.get_axis(ax_idx).tick_params(axis="x", colors=xaxiscolor)
+            if self._twin_axes.get(ax_idx) == "twiny":
                 self.get_axis(ax_idx).spines["top"].set_color(xaxiscolor)
             else:
                 self.get_axis(ax_idx).spines["bottom"].set_color(xaxiscolor)
         if yaxiscolor is not None:
             self.get_axis(ax_idx).yaxis.label.set_color(yaxiscolor)
-            self.get_axis(ax_idx).tick_params(axis="y", colors=yaxiscolor)
-            if self.twiny and ax_idx == 1:
+            if not self._has_custom_yticklabels(ax_idx):
+                self.get_axis(ax_idx).tick_params(axis="y", colors=yaxiscolor)
+            if self._twin_axes.get(ax_idx) == "twinx":
                 self.get_axis(ax_idx).spines["right"].set_color(yaxiscolor)
             else:
                 self.get_axis(ax_idx).spines["left"].set_color(yaxiscolor)
+
+    def set_shared_axis(
+        self,
+        xlims=None,
+        ylims=None,
+        xlabel=None,
+        ylabel=None,
+        xticks=None,
+        yticks=None,
+        default_xticks=5,
+        default_yticks=5,
+        xlabelpad=None,
+        ylabelpad=None,
+        xlabelrotate=0,
+        ylabelrotate=90,
+        xscale=None,
+        yscale=None,
+        format_ticks=True,
+        xformat="fixed",
+        yformat="fixed",
+        set_aspect="auto",
+        xaxiscolor="black",
+        yaxiscolor="black",
+        label_size=None,
+        **kwargs,
+    ):
+        """Configure all subplots at once for a shared-axis layout.
+
+        Mirrors :meth:`set_axis`, but applies the same limits, ticks, scales,
+        and colors to every subplot, and draws a single figure-level x/y label
+        centered across the whole subplot grid instead of per-axis labels.
+        Intended for figures created with ``sharex`` and/or ``sharey``.
+
+        Args:
+            xlims: X-axis limits as (min, max), applied to all subplots.
+            ylims: Y-axis limits as (min, max), applied to all subplots.
+            xlabel: Shared x-axis label, centered below the subplot grid.
+            ylabel: Shared y-axis label, centered left of the subplot grid.
+            xticks: Explicit x-axis tick positions for all subplots.
+            yticks: Explicit y-axis tick positions for all subplots.
+            default_xticks: Number of auto-generated x ticks.
+            default_yticks: Number of auto-generated y ticks.
+            xlabelpad: Gap in points between the x tick labels and the shared
+                x label. Defaults to ``rcParams["axes.labelpad"]``.
+            ylabelpad: Gap in points between the y tick labels and the shared
+                y label. Defaults to ``rcParams["axes.labelpad"]``.
+            xlabelrotate: Rotation of the shared x label.
+            ylabelrotate: Rotation of the shared y label.
+            xscale: X-axis scale type (e.g., 'log').
+            yscale: Y-axis scale type (e.g., 'log').
+            format_ticks: If True, apply tick formatting for log scales.
+            xformat: X tick format type ('fixed', 'scalar', 'g', '10').
+            yformat: Y tick format type ('fixed', 'scalar', 'g', '10').
+            xaxiscolor: Color for x-axis elements and the shared x label.
+            yaxiscolor: Color for y-axis elements and the shared y label.
+            label_size: Font size of the shared labels. Defaults to
+                ``rcParams["axes.labelsize"]``.
+        """
+        if not self.sharex and not self.sharey:
+            _logger.warning(
+                "set_shared_axis called on a figure without sharex/sharey; "
+                "settings are still applied to every subplot"
+            )
+        n_axes = self.idx_totals[0] * self.idx_totals[1]
+        for ax_idx in range(n_axes):
+            self.set_axis(
+                xlims=xlims,
+                ylims=ylims,
+                xticks=xticks,
+                yticks=yticks,
+                default_xticks=default_xticks,
+                default_yticks=default_yticks,
+                ax_idx=ax_idx,
+                xscale=xscale,
+                yscale=yscale,
+                format_ticks=format_ticks,
+                xformat=xformat,
+                yformat=yformat,
+                set_aspect=set_aspect,
+                xaxiscolor=xaxiscolor,
+                yaxiscolor=yaxiscolor,
+                **kwargs,
+            )
+        if xlabel is None and ylabel is None:
+            return self
+
+        axes = list(self._iter_axes())[:n_axes]
+        if label_size is None:
+            label_size = plt.rcParams["axes.labelsize"]
+        if xlabelpad is None:
+            xlabelpad = plt.rcParams["axes.labelpad"]
+        if ylabelpad is None:
+            ylabelpad = plt.rcParams["axes.labelpad"]
+
+        # Per-axis labels would duplicate the shared label.
+        for axis in axes:
+            if xlabel is not None:
+                axis.set_xlabel("")
+            if ylabel is not None:
+                axis.set_ylabel("")
+
+        if xlabel is not None:
+            xlabel = self._resolve_auto_label(xlabel, "x")
+            if getattr(self, "_shared_xlabel", None) is not None:
+                self._shared_xlabel.remove()
+            self._shared_xlabel = _SharedAxisLabel(
+                axes,
+                "x",
+                xlabelpad,
+                text=xlabel,
+                ha="center",
+                va="top",
+                rotation=xlabelrotate,
+                color=xaxiscolor,
+                fontsize=label_size,
+            )
+            self.fig.add_artist(self._shared_xlabel)
+            if self.data_storage is not None:
+                self.data_storage.update_labels(xlabel=xlabel)
+        if ylabel is not None:
+            ylabel = self._resolve_auto_label(ylabel, "y")
+            if getattr(self, "_shared_ylabel", None) is not None:
+                self._shared_ylabel.remove()
+            self._shared_ylabel = _SharedAxisLabel(
+                axes,
+                "y",
+                ylabelpad,
+                text=ylabel,
+                ha="right",
+                va="center",
+                rotation=ylabelrotate,
+                color=yaxiscolor,
+                fontsize=label_size,
+            )
+            self.fig.add_artist(self._shared_ylabel)
+            if self.data_storage is not None:
+                self.data_storage.update_labels(ylabel=ylabel)
+        self._fit_shared_labels()
+        return self
+
+    def _fit_shared_labels(self, margin=0.01):
+        """Grow the bottom/left figure margins so shared labels stay on canvas."""
+        if self.fig.get_layout_engine() is not None:
+            return
+        self.fig.canvas.draw()
+        renderer = self.fig.canvas.get_renderer()
+        to_fig = self.fig.transFigure.inverted()
+        params = self.fig.subplotpars
+        bottom, left = params.bottom, params.left
+        xlabel = getattr(self, "_shared_xlabel", None)
+        if xlabel is not None:
+            y0 = xlabel.get_window_extent(renderer).transformed(to_fig).y0
+            if y0 < margin:
+                bottom += margin - y0
+        ylabel = getattr(self, "_shared_ylabel", None)
+        if ylabel is not None:
+            x0 = ylabel.get_window_extent(renderer).transformed(to_fig).x0
+            if x0 < margin:
+                left += margin - x0
+        if bottom != params.bottom or left != params.left:
+            self.fig.subplots_adjust(bottom=bottom, left=left)
 
     def add_colorbar(
         self, zlabel, zticks=None, zformat=1, zlabelpad=17, cbar=None, **kwargs
@@ -2167,15 +2786,31 @@ class FigureGenerator:
             cfig,
             cax=cbar_ax,
         )
-        if hasattr(self, "digitized") and self.digitized:
-            cbar.set_ticks(list(range(len(zticks))))
-        else:
-            cbar.set_ticks(zticks)
-        cbar.set_ticklabels(self.format_ticks(zticks, zformat))
+        if zticks is not None:
+            if hasattr(self, "digitized") and self.digitized:
+                cbar.set_ticks(list(range(len(zticks))))
+            else:
+                cbar.set_ticks(zticks)
+            cbar.set_ticklabels(self.format_ticks(zticks, zformat))
+        # without zticks matplotlib's automatic colorbar ticks are kept
         zlabel = self._resolve_auto_label(zlabel, "z")
         cbar.set_label(zlabel, rotation=-90, labelpad=zlabelpad)
         if self.data_storage is not None:
             self.data_storage.update_labels(zlabel=zlabel)
+
+    def _record_subplot_legend_labels(self, labels):
+        """Remember labels already shown in a per-subplot legend."""
+        for label in labels:
+            if label and label not in self._subplot_legend_labels:
+                self._subplot_legend_labels.append(label)
+
+    def clear_subplot_legend_labels(self):
+        """Forget all labels recorded from per-subplot legends.
+
+        Call this if a later :meth:`add_shared_legend` should show entries that
+        were already drawn in a subplot legend.
+        """
+        self._subplot_legend_labels = []
 
     def add_legend(
         self,
@@ -2186,34 +2821,73 @@ class FigureGenerator:
         ncol=1,
         handlelength=1.2,
         reverse_legend=False,
+        x_offset=0,
+        y_offset=0,
+        track_labels=True,
         **kwargs,
     ):
         """Add a legend to the figure.
 
         Args:
-            loc: Legend location string.
+            loc: Legend location string. One of ``best``, ``upper right``,
+                ``upper left``, ``lower left``, ``lower right``, ``right``,
+                ``center left``, ``center right``, ``lower center``,
+                ``upper center``, ``center``, ``top``, ``bottom``, or
+                ``right``. The special values ``top``, ``bottom``, and
+                ``right`` place the legend outside the axes area.
             fontsize: Legend font size.
             ax_idx: Axis index to attach the legend to.
             bbox_to_anchor: Bounding box anchor for legend positioning.
             ncol: Number of legend columns.
+            handlelength: Length of the legend handles (in font-size units).
             reverse_legend: If True, reverse the order of legend entries.
+            x_offset: Horizontal offset applied to the default legend anchor
+                for ``top``, ``bottom``, and ``right`` placements.
+            y_offset: Vertical offset applied to the default legend anchor
+                for ``top``, ``bottom``, and ``right`` placements.
+            track_labels: If True, record the labels shown here so that a later
+                :meth:`add_shared_legend` call can omit them and avoid showing
+                the same entry twice.
         """
         handles, labels = self.get_axis(ax_idx).get_legend_handles_labels()
+        if self._legend_proxies:
+            proxy_handles, proxy_labels = zip(
+                *((p, p.get_label()) for p in self._legend_proxies)
+            )
+            handles = list(handles) + list(proxy_handles)
+            labels = list(labels) + list(proxy_labels)
         if reverse_legend:
             handles, labels = handles[::-1], labels[::-1]
-        self.get_axis(ax_idx).legend(
-            handles,
-            labels,
+
+        if track_labels:
+            self._record_subplot_legend_labels(labels)
+
+        ax = self.get_axis(ax_idx)
+        loc_map = {
+            "top": ("upper center", (0.5 + x_offset, 1.02 + y_offset)),
+            "bottom": ("lower center", (0.5 + x_offset, -0.02 + y_offset)),
+            "right": ("center left", (1.02 + x_offset, 0.5 + y_offset)),
+        }
+
+        legend_kwargs = dict(
             frameon=False,
-            loc=loc,
             ncol=ncol,
             prop={"size": fontsize},
             labelspacing=0.2,
             columnspacing=0.4,
-            handlelength=1,
+            handlelength=handlelength,
             handleheight=1,
-            bbox_to_anchor=bbox_to_anchor,
         )
+        if loc in loc_map:
+            mpl_loc, default_anchor = loc_map[loc]
+            anchor = bbox_to_anchor if bbox_to_anchor is not None else default_anchor
+            legend_kwargs.update(loc=mpl_loc, bbox_to_anchor=anchor)
+            legend_kwargs.update(kwargs)
+            self.fig.legend(handles, labels, **legend_kwargs)
+        else:
+            legend_kwargs.update(loc=loc, bbox_to_anchor=bbox_to_anchor)
+            legend_kwargs.update(kwargs)
+            ax.legend(handles, labels, **legend_kwargs)
 
     def add_shared_legend(
         self,
@@ -2224,6 +2898,9 @@ class FigureGenerator:
         deduplicate=True,
         reverse_legend=False,
         ax_indices=None,
+        y_offset=0,
+        x_offset=0,
+        exclude_subplot_labels=True,
         **kwargs,
     ):
         """Add a figure-level legend shared across multiple subplots.
@@ -2238,9 +2915,17 @@ class FigureGenerator:
                 insertion order.
             reverse_legend: If True, reverse final legend order.
             ax_indices: Optional iterable of axis indices to include.
+            x_offset: Horizontal offset applied to the default legend anchor
+                for ``top``, ``bottom``, and ``right`` placements.
+            y_offset: Vertical offset applied to the default legend anchor
+                for ``top``, ``bottom``, and ``right`` placements.
+            exclude_subplot_labels: If True, omit entries already shown by a
+                previous :meth:`add_legend` call, so a label does not appear in
+                both a subplot legend and the shared legend.
 
         Returns:
-            The created matplotlib Legend instance.
+            The created matplotlib Legend instance, or None if no entries
+            remain to show.
         """
         if ax_indices is None:
             axes = list(self._iter_axes())
@@ -2254,6 +2939,13 @@ class FigureGenerator:
             handles.extend(axis_handles)
             labels.extend(axis_labels)
 
+        if self._legend_proxies:
+            proxy_handles, proxy_labels = zip(
+                *((p, p.get_label()) for p in self._legend_proxies)
+            )
+            handles.extend(proxy_handles)
+            labels.extend(proxy_labels)
+
         if deduplicate:
             unique_handles = []
             unique_labels = []
@@ -2265,6 +2957,26 @@ class FigureGenerator:
                     unique_labels.append(label)
             handles, labels = unique_handles, unique_labels
 
+        if exclude_subplot_labels and self._subplot_legend_labels:
+            already_shown = set(self._subplot_legend_labels)
+            kept = [
+                (handle, label)
+                for handle, label in zip(handles, labels)
+                if label not in already_shown
+            ]
+            if kept:
+                handles, labels = [list(item) for item in zip(*kept)]
+            else:
+                handles, labels = [], []
+
+        if not labels:
+            _logger.warning(
+                "No legend entries remain for the shared legend; all labels are "
+                "already shown in subplot legends. Pass "
+                "exclude_subplot_labels=False to show them anyway."
+            )
+            return None
+
         if reverse_legend:
             handles, labels = handles[::-1], labels[::-1]
 
@@ -2272,9 +2984,9 @@ class FigureGenerator:
             ncol = max(1, len(labels))
 
         loc_map = {
-            "top": ("upper center", (0.5, 1.02)),
-            "bottom": ("lower center", (0.5, -0.02)),
-            "right": ("center left", (1.02, 0.5)),
+            "top": ("upper center", (0.5 + x_offset, 1.02 + y_offset)),
+            "bottom": ("lower center", (0.5 + x_offset, -0.02 + y_offset)),
+            "right": ("center left", (1.02 + x_offset, 0.5 + y_offset)),
         }
 
         if loc in loc_map:
@@ -2283,10 +2995,7 @@ class FigureGenerator:
         else:
             mpl_loc = loc
             anchor = bbox_to_anchor
-
-        legend = self.fig.legend(
-            handles,
-            labels,
+        legend_kwargs = dict(
             frameon=False,
             loc=mpl_loc,
             ncol=ncol,
@@ -2297,13 +3006,20 @@ class FigureGenerator:
             handleheight=1,
             bbox_to_anchor=anchor,
         )
+        # extra matplotlib legend options override the defaults
+        legend_kwargs.update(kwargs)
+        legend = self.fig.legend(handles, labels, **legend_kwargs)
 
         if loc == "top" and bbox_to_anchor is None:
-            self._auto_adjust_top_shared_legend(legend)
+            self._auto_adjust_top_shared_legend(
+                legend, x_offset=x_offset, y_offset=y_offset
+            )
 
         return legend
 
-    def _auto_adjust_top_shared_legend(self, legend, gap=0.01, max_top=0.995):
+    def _auto_adjust_top_shared_legend(
+        self, legend, gap=0.01, max_top=0.995, x_offset=0, y_offset=0
+    ):
         """Place top shared legend close to panels, adjusting top margin if needed."""
         self.fig.canvas.draw()
         renderer = self.fig.canvas.get_renderer()
@@ -2320,9 +3036,9 @@ class FigureGenerator:
             self.fig.canvas.draw()
             panel_top = max(axis.get_position().y1 for axis in self._iter_axes())
 
-        target_anchor_y = panel_top + gap + legend_height
+        target_anchor_y = panel_top + gap + legend_height + y_offset
         legend.set_bbox_to_anchor(
-            (0.5, target_anchor_y), transform=self.fig.transFigure
+            (0.5 + x_offset, target_anchor_y), transform=self.fig.transFigure
         )
         self.fig.canvas.draw()
 
@@ -2439,7 +3155,7 @@ class FigureGenerator:
         if file_name is not None:
             self.file_name = file_name
         if figure_description is not None:
-            self.figure_description = None
+            self.figure_description = figure_description
         self.save_fig(os.path.join(self.save_location, self.file_name))
         should_save = save_data if save_data is not None else self.save_data
         if should_save and self.data_storage is not None:
@@ -2452,8 +3168,8 @@ class FigureGenerator:
         plt.show()
 
     def close(self):
-        """Close the current figure and release its resources."""
-        plt.close()
+        """Close this generator's figure and release its resources."""
+        plt.close(self.fig)
 
     def set_default_figure_settings(
         self, font_size=10, label_size=12, svg_font_setting="none"
@@ -2495,8 +3211,8 @@ class FigureGenerator:
             Cleaned string with math-text delimiters removed.
         """
         replaceUSD = False
-        if "\$" in string:
-            string = string.replace("\$", "USD")
+        if r"\$" in string:
+            string = string.replace(r"\$", "USD")
             replaceUSD = True
         if "$" in string:
             string = string.replace("$", "")

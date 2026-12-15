@@ -1,14 +1,21 @@
 # Installation
 
+psPlotKit requires **Python 3.10 or newer** (tested on 3.10–3.13).
+
 ## Via pip (from GitHub)
 
 ```bash
 pip install git+https://github.com/avdudchenko/psPlotKit.git
 ```
 
-## Development Setup (Conda)
+The installed package does not include the example data or the large `.h5`
+test fixtures. Clone the repository (below) to run the examples or the test
+suite.
 
-Clone the repo and create the conda environment:
+## Development setup (conda)
+
+Clone the repository and create the conda environment, which also installs
+psPlotKit in editable mode:
 
 ```bash
 git clone https://github.com/avdudchenko/psPlotKit.git
@@ -17,27 +24,31 @@ conda env create -f psplotkit.yml
 conda activate psPlotKit
 ```
 
+Or install into an existing environment from the clone:
+
+```bash
+pip install -e .
+```
+
 ### Update an existing dev environment
 
 ```bash
 conda env update -n psPlotKit --file psplotkit.yml
 ```
 
-### Install into an existing environment
+### Run the tests
 
 ```bash
-conda env update -n YOUR_ENV --file psplotkit.yml
+MPLBACKEND=Agg pytest src
 ```
 
 ## Dependencies
-
-psPlotKit requires Python 3.11+ and the following packages:
 
 | Package | Purpose |
 |---------|---------|
 | `h5py` | Reading HDF5 parameter sweep files |
 | `quantities` | Physical unit handling and conversion |
-| `matplotlib` | Plot generation |
+| `matplotlib` (>= 3.10) | Plot generation (`hatchcolor` support) |
 | `numpy` | Array operations |
 | `scipy` | Interpolation and scientific computing |
 | `sigfig` | Significant figure formatting |

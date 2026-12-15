@@ -253,6 +253,8 @@ class TestKeyDiscovery:
 @pytest.fixture
 def bgw_dm():
     """PsDataManager with bgw h5 limited to the 1-stage directory."""
+    if not os.path.exists(_bgw_h5):
+        pytest.skip("example data not installed (repository checkout only)")
     dm = PsDataManager(_bgw_h5)
     return dm
 
@@ -1044,6 +1046,7 @@ class TestPsCostingManagerSynthetic:
         cm._build_per_group_formula_expressions()
         cm._build_total_formula_expressions()
         dm.evaluate_expressions()
+        cm._register_validation_keys()
 
         assert cm._validate() is True
 
@@ -1078,6 +1081,7 @@ class TestPsCostingManagerSynthetic:
         cm._build_per_group_formula_expressions()
         cm._build_total_formula_expressions()
         dm.evaluate_expressions()
+        cm._register_validation_keys()
 
         assert cm._validate(error_on_failure=False) is False
 
@@ -1293,3 +1297,42 @@ class TestCheckDiscoveryStatus:
         with pytest.raises(KeyError, match="missing_opex_key") as exc_info:
             cm._check_discovery_status()
         assert "capital_cost" not in str(exc_info.value)
+
+
+class TestReturnKeyUniqueness:
+    """Discovered keys must never collide (refactor phase 2)."""
+
+    def test_same_unit_name_in_two_locations(self):
+        cm = PsCostingManager(PsDataManager(), PsCostingPackage(), [])
+        rk_a = cm._add_discovered_key(
+            "Pumps",
+            "pump",
+            "capex",
+            "capital_cost",
+            "fs.train_a.pump.costing.capital_cost",
+        )
+        rk_b = cm._add_discovered_key(
+            "Pumps",
+            "pump",
+            "capex",
+            "capital_cost",
+            "fs.train_b.pump.costing.capital_cost",
+        )
+        assert rk_a != rk_b
+        assert cm._discovered_keys[rk_a] == "fs.train_a.pump.costing.capital_cost"
+        assert cm._discovered_keys[rk_b] == "fs.train_b.pump.costing.capital_cost"
+
+    def test_same_unit_in_two_groups(self):
+        cm = PsCostingManager(PsDataManager(), PsCostingPackage(), [])
+        fk = "fs.ROUnits[1].costing.capital_cost"
+        rk_1 = cm._add_discovered_key("G1", "ROUnits", "capex", "capital_cost", fk)
+        rk_2 = cm._add_discovered_key("G2", "ROUnits", "capex", "capital_cost", fk)
+        assert rk_1 != rk_2
+
+    def test_rediscovery_is_idempotent(self):
+        cm = PsCostingManager(PsDataManager(), PsCostingPackage(), [])
+        fk = "fs.ROUnits[1].costing.capital_cost"
+        rk_1 = cm._add_discovered_key("RO", "ROUnits", "capex", "capital_cost", fk)
+        rk_2 = cm._add_discovered_key("RO", "ROUnits", "capex", "capital_cost", fk)
+        assert rk_1 == rk_2
+        assert len(cm._discovered_keys) == 1

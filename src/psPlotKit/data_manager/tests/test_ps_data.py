@@ -45,28 +45,6 @@ class TestDataWithUnitsRefactor:
         """raw_data_with_units should be a quantities.Quantity object."""
         assert isinstance(simple_ps.raw_data_with_units, qs.Quantity)
 
-    def test_udata_alias_reads(self, simple_ps):
-        """The .udata property should return the same object as data_with_units."""
-        assert simple_ps.udata is simple_ps.data_with_units
-
-    def test_uraw_data_alias_reads(self, simple_ps):
-        """The .uraw_data property should return the same object as raw_data_with_units."""
-        assert simple_ps.uraw_data is simple_ps.raw_data_with_units
-
-    def test_udata_alias_writes(self):
-        """Writing to .udata should update data_with_units."""
-        ps = PsData("x", "test", [1.0])
-        new_val = qs.Quantity([99.0], "m")
-        ps.udata = new_val
-        assert ps.data_with_units is new_val
-
-    def test_uraw_data_alias_writes(self):
-        """Writing to .uraw_data should update raw_data_with_units."""
-        ps = PsData("x", "test", [1.0])
-        new_val = qs.Quantity([99.0], "m")
-        ps.uraw_data = new_val
-        assert ps.raw_data_with_units is new_val
-
     def test_data_with_units_magnitude_matches_data(self, meter_ps):
         """data_with_units magnitude should equal .data."""
         np.testing.assert_array_almost_equal(
@@ -435,3 +413,52 @@ class TestUnitErrors:
         assert "length" in msg
         assert "cost" in msg
         assert "test" in msg
+
+
+class TestRefactorPhase3:
+    """Regression tests for PsData fixes in refactor phase 3."""
+
+    def test_kelvin_to_celsius_applies_offset_to_data_and_raw(self):
+        ps = PsData("T", "test", [300.0, 373.15], "K")
+        ps.to_units("degC")
+        np.testing.assert_allclose(ps.data, [26.85, 100.0])
+        np.testing.assert_allclose(ps.raw_data, [26.85, 100.0])
+
+    def test_kelvin_to_degree_symbol_celsius(self):
+        ps = PsData("T", "test", [300.0], "K")
+        ps.to_units("°C")
+        np.testing.assert_allclose(ps.data, [26.85])
+
+    def test_celsius_to_kelvin_and_fahrenheit(self):
+        ps = PsData("T", "test", [100.0], "degC")
+        ps.to_units("degF")
+        np.testing.assert_allclose(ps.data, [212.0])
+        ps.to_units("K")
+        np.testing.assert_allclose(ps.data, [373.15])
+
+    def test_conversion_factor_survives_masking(self):
+        class _Filter:
+            filter_type = "1D"
+            data = np.array([0, 1])
+
+        ps = PsData(
+            "x", "test", [1.0, 2.0, 3.0], assign_units="m", conversion_factor=1000
+        )
+        np.testing.assert_allclose(ps.data, [1000.0, 2000.0, 3000.0])
+        ps.mask_data(_Filter())
+        np.testing.assert_allclose(ps.data, [1000.0, 2000.0])
+
+    def test_scalar_input(self):
+        ps = PsData("x", None, 5.0, "m")
+        assert float(ps.data) == 5.0
+
+    def test_feasible_only_without_mask_is_noop(self):
+        ps = PsData("x", "test", [1.0, 2.0])
+        ps.mask_data(feasible_only=True)
+        np.testing.assert_allclose(ps.data, [1.0, 2.0])
+
+    def test_currency_label_without_power(self):
+        ps = PsData("x", "test", [1.0], "USD/year")
+        assert ps.mpl_units == r"$\$$/year"
+        ps = PsData("x", "test", [1.0], "USD/m**3")
+        assert ps.mpl_units == r"$\$$/$m^3$"

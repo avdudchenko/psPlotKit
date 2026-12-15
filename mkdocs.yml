@@ -46,6 +46,9 @@ plugins:
             show_root_full_path: false
             members_order: source
             heading_level: 2
+            docstring_options:
+              warn_missing_types: false
+              warn_unknown_params: false
 
 markdown_extensions:
   - pymdownx.highlight:
@@ -70,19 +73,21 @@ nav:
       - Data Management: guide/data-management.md
       - Expressions: guide/expressions.md
       - Costing: guide/costing.md
+      - Exporting Data: guide/exporter.md
       - Plotting: guide/plotting.md
   - API Reference:
       - Data Manager:
           - PsDataImport: api/data_importer.md
           - PsData: api/ps_data.md
           - PsDataManager: api/ps_data_manager.md
-          - PsCosting: api/ps_costing.md
+          - Costing: api/ps_costing.md
           - PsDataExporter: api/ps_data_exporter.md
           - Expressions: api/ps_expression.md
       - Data Plotter:
           - FigureGenerator: api/fig_generator.md
-          - linePlotter: api/line_plotter.md
-          - boxPlotter: api/box_plotter.md
+          - PlotOptionsManager: api/plot_options.md
+          - LinePlotter: api/line_plotter.md
+          - BoxPlotter: api/box_plotter.md
           - BreakDownPlotter: api/break_down_plotter.md
           - MapPlotter: api/map_plotter.md
           - Plot Data Storage: api/plot_data_storage.md

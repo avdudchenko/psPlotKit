@@ -58,7 +58,6 @@ def test_data_importer(get_data):
             },
         },
     }
-    print(datamanager.file_index)
     for key, sub_dict in expected_file_index.items():
         for sub_key, sub_item in sub_dict.items():
             assert sub_item == datamanager.file_index[key][sub_key]
@@ -154,3 +153,125 @@ def test_data_importer(get_data):
 #     print(index_list, index_str)
 #     assert index_list == None
 #     assert index_str == None
+
+
+def test_single_character_return_key():
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(os.path.join(_this_file_path, "single_dir_test.h5"))
+    dm.load_data([{"filekey": "output_c", "return_key": "c"}], exact_keys=True)
+    assert len(dm) == 1
+
+
+def _multi():
+    return os.path.join(_this_file_path, "multi_dir_test.h5")
+
+
+def _single():
+    return os.path.join(_this_file_path, "single_dir_test.h5")
+
+
+def test_plain_string_keys_load():
+    """Plain-string key lists (documented form) must not crash."""
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_multi())
+    dm.load_data(["LCOW"], exact_keys=True)
+    assert len(dm) == 4  # one per directory
+
+
+def test_standalone_get_data_keys_are_hashable_tuples():
+    imp = PsDataImport(_multi())
+    data = imp.get_data([{"filekey": "LCOW", "return_key": "LCOW"}], exact_keys=True)
+    assert len(data) == 4
+    for (return_dir, return_key), _ in data.items():
+        assert isinstance(return_dir, tuple)
+        assert return_key == "LCOW"
+    imp.close()
+
+
+def test_get_data_rejects_bare_string():
+    imp = PsDataImport(_multi())
+    with pytest.raises(TypeError):
+        imp.get_data("LCOW")
+    imp.close()
+
+
+def test_custom_directory_on_multi_dir_file():
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_multi())
+    dm.register_data_key("LCOW", "LCOW", directory="cdir")
+    dm.load_data()
+    keys = list(dm.keys())
+    assert len(keys) == 4
+    for k in keys:
+        assert k[-2:] == ("cdir", "LCOW")
+
+
+def test_search_directories_limits_import():
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_multi())
+    dm.register_data_key(
+        "LCOW", "LCOW", search_directories=[("erd_type", "pressure_exchanger")]
+    )
+    dm.load_data()
+    assert len(dm) == 2
+    assert all(("erd_type", "pressure_exchanger") in k for k in dm.keys())
+
+
+def test_search_directories_do_not_leak_to_later_keys():
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_multi())
+    dm.load_data(
+        [
+            {
+                "filekey": "LCOW",
+                "return_key": "LCOW_pe",
+                "search_directories": ["pressure_exchanger"],
+            },
+            {"filekey": "LCOW", "return_key": "LCOW_all"},
+        ]
+    )
+    assert sum("LCOW_pe" in k for k in dm.keys()) == 2
+    assert sum("LCOW_all" in k for k in dm.keys()) == 4
+
+
+def test_missing_directly_passed_key_raises():
+    """Keys passed to load_data are checked like registered keys."""
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_single())
+    with pytest.raises(KeyError, match="nope"):
+        dm.load_data([{"filekey": "not_a_key", "return_key": "nope"}])
+
+
+def test_fuzzy_match_default_is_not_permissive():
+    """Default fuzzy cutoff must not match unrelated keys."""
+    from psPlotKit.data_manager.ps_data_manager import PsDataManager
+
+    dm = PsDataManager(_single())
+    dm.load_data(
+        [{"filekey": "completely_unrelated_name", "return_key": "x"}],
+        exact_keys=False,
+        raise_error=False,
+    )
+    assert len(dm) == 0
+
+
+def test_get_feasible_idxs_returns_mask_or_none():
+    imp = PsDataImport(_single())
+    imp._get_data(imp.directories[0])
+    mask = imp.get_feasible_idxs()
+    assert mask is None or mask.dtype == bool
+    np_mask = imp.get_feasible_idxs(data=[1, 2, 3], val=2)
+    assert list(np_mask) == [True, False, True]
+    imp.close()
+
+
+def test_close_releases_file():
+    with PsDataImport(_single()) as imp:
+        pass
+    assert not imp.data_file.id.valid

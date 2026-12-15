@@ -1,7 +1,5 @@
 from psPlotKit.data_plotter.fig_generator import FigureGenerator
-from psPlotKit.data_manager import data_importer
 from psPlotKit.util.util_funcs import create_save_location
-import os
 import copy
 
 from psPlotKit.util import logger
@@ -42,9 +40,18 @@ class BreakDownPlotter:
         self.PsData.select_data(ykeys, add_to_existing=True, require_all_in_dir=False)
 
     def define_hatch_groups(self, groups=None):
-        self.hatch_groups = groups
+        # copy so the caller's dicts are not modified while plotting
+        self.hatch_groups = copy.deepcopy(groups) if groups else {}
 
     def define_area_groups(self, groups):
+        """Define area groups as ``{"RO": {...}, ...}`` or ``[{"RO": {...}}, ...]``.
+
+        Group options may include ``label`` and ``color``.  The dict form is
+        normalised to the list form so both keep their options and order.
+        """
+        groups = copy.deepcopy(groups) if groups else []
+        if isinstance(groups, dict):
+            groups = [{key: (opts or {})} for key, opts in groups.items()]
         self.area_groups = groups
 
     def _get_color(self, label):
@@ -75,8 +82,18 @@ class BreakDownPlotter:
             return color
 
     def define_plot_styles(self, hatch_options=None, line_color_list=None):
+        """Set the default hatch patterns and area colors.
+
+        Args:
+            hatch_options: Hatch patterns assigned (cyclically) to hatch
+                groups that do not specify ``"hatch"``.
+            line_color_list: Colors assigned to area groups that do not
+                specify ``"color"``.
+        """
         if hatch_options is None:
             self.hatch_options = ["", "////", "///\\\\"]
+        else:
+            self.hatch_options = list(hatch_options)
         if line_color_list is None:
             self.line_colors = [
                 "#a6cee3",
@@ -146,26 +163,46 @@ class BreakDownPlotter:
                                 return True
         return False
 
+    def _hatch_matches(self, h_key, skey):
+        """Return True if hatch group *h_key* applies to data key *skey*.
+
+        In exact mode (some hatch key equals an element of a selected key,
+        e.g. ``"LCOW_capex"`` in ``("costing", "RO", "LCOW_capex")``) only
+        exact element matches count, so ``"LCOW_capex"`` does not also
+        match ``"LCOW_capex_fraction"``.  Otherwise substring matching is
+        used.
+        """
+        if self._hatch_exact_mode:
+            return self.check_key_in_dir(skey, h_key)
+        return h_key in str(skey)
+
     def _get_group_options(self, selected_keys, xdata, ydata):
         self.plot_areas = {}
-        # self.area_groups = {}
-        for skey in self._get_ydata(selected_keys, ydata):
+        ykeys = self._get_ydata(selected_keys, ydata)
+        self._hatch_exact_mode = any(
+            self.check_key_in_dir(skey, h_key)
+            for skey in ykeys
+            for h_key in self.hatch_groups
+        )
+        for skey in ykeys:
             opts = None
             key = None
-            color = None
             for i, key in enumerate(self.hatch_groups):
-                if key in str(skey):
+                if self._hatch_matches(key, skey):
                     opts = self.hatch_groups[key]
                     if opts.get("label") == None:
                         opts["label"] = key
                     if opts.get("color") == None:
                         opts["color"] = "white"
                     if opts.get("hatch") == None:
-                        opts["hatch"] = self.hatch_options[i]
+                        opts["hatch"] = self.hatch_options[i % len(self.hatch_options)]
 
                     self.hatch_groups[key] = copy.deepcopy(opts)
             for akey in self.area_groups:
                 _label = None
+                # reset per area group so a group's color cannot leak into
+                # the next group
+                color = None
                 if isinstance(akey, dict):
                     akey, item = list(akey.items())[0]
                     if isinstance(item, dict):
@@ -175,16 +212,29 @@ class BreakDownPlotter:
                             color = item["color"]
                     else:
                         _label = item
-                if self.check_key_in_dir(skey, akey):
+
+                hatch_found = False
+                if self.hatch_groups != {}:
+                    for key in self.hatch_groups.keys():
+                        if self._hatch_matches(key, skey):
+                            hatch_found = True
+                            break
+                if self.check_key_in_dir(skey, akey) and (
+                    self.hatch_groups == {} or hatch_found
+                ):
                     if _label is None:
                         _label = akey
                     plot_label = _label
                     cur_line = {}
                     raw_ydata = self.selected_data[skey]
-                    raw_xdata = self.selected_data[self._replace_key(skey, xdata)]
+                    # x data lives in the same directory as the y data
+                    if xdata in self.selected_data:
+                        raw_xdata = self.selected_data[xdata]
+                    else:
+                        raw_xdata = self.selected_data[self._replace_key(skey, xdata)]
+
                     cur_line["ydata"] = raw_ydata.data
                     cur_line["xdata"] = raw_xdata.data
-
                     if self.xunit == None:
                         self.xunit = raw_xdata.mpl_units
                     if self.xdata_label == None:
@@ -199,11 +249,9 @@ class BreakDownPlotter:
 
                     if self.hatch_groups != {}:
                         for h_key in self.hatch_groups:
-                            # print("ss", h_key, akey, skey)
-                            if h_key in str(skey):
+                            if self._hatch_matches(h_key, skey):
 
                                 _label = tuple([h_key, akey])
-                                plot_label.replace(h_key, "")
                                 if color is None:
                                     color = self._get_color(h_key)
                                 cur_line["color"] = color
@@ -221,9 +269,8 @@ class BreakDownPlotter:
             if isinstance(akey, dict):
                 akey, item = list(akey.items())[0]
             for key in self.plot_areas.keys():
-                if akey == key:
+                if akey in key:
                     self.plot_order.append(key)
-        # assert False
 
     def plotbreakdown(
         self,
@@ -233,21 +280,17 @@ class BreakDownPlotter:
         generate_figure=True,
         legend_loc="upper left",
         legend_cols=2,
-        fig_options={},
+        fig_options=None,
     ):
-
         self._select_data(xdata, ydata)
         self.selected_data = self.PsData.get_selected_data()
-        self.selected_data.display()
         self.generate_groups_lines = self._get_group_options(
             self.selected_data.keys(), xdata, ydata
         )
-        self.fig_options = fig_options
+        self.fig_options = dict(fig_options) if fig_options else {}
         self.index = 0
-        if axis_options is None:
-            self.axis_options = {}
-        else:
-            self.axis_options = axis_options
+        # copy so the caller's dict is not modified
+        self.axis_options = dict(axis_options) if axis_options else {}
         if self.axis_options.get("xlabel") == None:
             self.axis_options["xlabel"] = self._get_axis_label(
                 self.xdata_label, self.xunit
@@ -267,9 +310,12 @@ class BreakDownPlotter:
     def plot_imported_data(self):
         if "fig_object" in self.fig_options:
             self.fig = self.fig_options.get("fig_object")
+            self._owns_fig = False
         else:
             self.fig = FigureGenerator()
-            self.fig.init_figure(**self.fig_options)
+            init_options = {k: v for k, v in self.fig_options.items() if k != "ax_idx"}
+            self.fig.init_figure(**init_options)
+            self._owns_fig = True
         plotted_legend = []
         for group, items in self.hatch_groups.items():
             self.fig.plot_area([], [], **items)
@@ -293,10 +339,17 @@ class BreakDownPlotter:
             old_data = line["ydata"]
 
     def generate_figure(self, loc="upper left", cols=2):
+        """Apply axis options, add the legend, then save/show/close.
+
+        A figure passed in via ``fig_options={"fig_object": ...}`` is not
+        closed, so the caller can keep drawing on it.
+        """
+        legend_options = {"loc": loc, "ncol": cols}
         if "ax_idx" in self.fig_options:
             self.axis_options["ax_idx"] = self.fig_options["ax_idx"]
+            legend_options["ax_idx"] = self.fig_options["ax_idx"]
         self.fig.set_axis(**self.axis_options)
-        self.fig.add_legend(loc=loc, ncol=cols)
+        self.fig.add_legend(**legend_options)
 
         if self.save_name is not None:
             self.fig.save(self.save_location, self.save_name)
@@ -304,8 +357,5 @@ class BreakDownPlotter:
         if self.show_fig:
             self.fig.show()
 
-        self.fig.close()
-
-
-class breakDownPlotter(BreakDownPlotter):
-    _logger.warning("breakDownPlotter is deprecated, please use BreakDownPlotter")
+        if getattr(self, "_owns_fig", True):
+            self.fig.close()

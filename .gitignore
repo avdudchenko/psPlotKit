@@ -1,11 +1,20 @@
-
-*.csv
-*.csv
-psPlotKit/examples/figs/Water recovery vs LCOW.svg
-psPlotKit/examples/figs/Water recovery vs LCOW.csv
-psPlotKit/examples/figs/Brine salinity vs LCOW.svg
-psPlotKit/examples/figs/Brine salinity vs LCOW.csv
+# Python build / packaging
 *.pyc
+__pycache__/
 *.egg
 *.egg-info
+build/
+dist/
+
+# Test / coverage output
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Docs build
 site/
+
+# Generated figures and data exports (examples and scripts save into figs/)
+figs/
+*.csv

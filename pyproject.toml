@@ -1,20 +1,37 @@
 [build-system]
 requires = [
     "setuptools >= 64",
-    "setuptools_scm >= 7",
+    "setuptools_scm >= 8",
 ]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "psPlotKit"
+description = "Import, cost and plot parameter-sweep results from WaterTAP/IDAES simulations"
 readme = "README.md"
+authors = [{ name = "Alexander V. Dudchenko" }]
+requires-python = ">=3.10"
 dynamic = ["version"]
 dependencies = [
     "sigfig",
-    "h5py",
-    "quantities",
-    "matplotlib",
-    "pyyaml",
-    "scipy",
-    "numpy",
+    "h5py>=3.8",
+    # 0.16 is the first release supporting numpy 2
+    "quantities>=0.16",
+    # 3.10+ for Collection hatchcolor (plot_area hatch colours)
+    "matplotlib>=3.10",
+    # scipy >=1.15 supports the numpy 2.x series
+    "scipy>=1.15",
+    "numpy>=1.24",
 ]
+
+[tool.setuptools_scm]
+# version from git tags (e.g. v0.24); used when building outside a git checkout
+fallback_version = "0.0.0"
+
+[tool.setuptools.exclude-package-data]
+# Large example/test fixtures stay in the repository for development and CI
+# but are not shipped in the wheel. Tests that need them skip when absent.
+# (Folders without __init__.py are namespace packages, hence per-package keys.)
+"psPlotKit.examples.data" = ["*.h5"]
+"psPlotKit.data_manager.costing_packages.tests" = ["*.h5"]
+"psPlotKit.examples.figs" = ["*"]

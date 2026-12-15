@@ -110,7 +110,7 @@ class LineDataStorage(PlotDataStorage):
         super().__init__()
         self._series_order = []
 
-    def register_data(self, label, xdata, ydata):
+    def register_data(self, label, xdata, ydata, ax_idx=None):
         """Register a line data series.
 
         Args:
@@ -119,6 +119,8 @@ class LineDataStorage(PlotDataStorage):
                 auto-indexed (e.g. ``label_1``, ``label_2``, …).
             xdata: Array-like of x values.
             ydata: Array-like of y values (same length as *xdata*).
+            ax_idx: Axis the series was drawn on (used for per-axis
+                automatic limits; not exported).
         """
         label = self._resolve_label(label)
         xdata = np.asarray(xdata).flatten()
@@ -129,7 +131,7 @@ class LineDataStorage(PlotDataStorage):
                     label
                 )
             )
-        self._data[label] = {"x": xdata, "y": ydata}
+        self._data[label] = {"x": xdata, "y": ydata, "ax_idx": ax_idx}
         self._series_order.append(label)
 
     def _build_csv_data(self):
@@ -185,7 +187,7 @@ class ErrorBarDataStorage(PlotDataStorage):
         super().__init__()
         self._series_order = []
 
-    def register_data(self, label, xdata, ydata, xerr=None, yerr=None):
+    def register_data(self, label, xdata, ydata, xerr=None, yerr=None, ax_idx=None):
         """Register an error-bar data series.
 
         Args:
@@ -196,6 +198,7 @@ class ErrorBarDataStorage(PlotDataStorage):
             ydata: Array-like of y values.
             xerr: Optional array-like of x-direction errors.
             yerr: Optional array-like of y-direction errors.
+            ax_idx: Axis the series was drawn on (not exported).
         """
         label = self._resolve_label(label)
         xdata = np.asarray(xdata).flatten()
@@ -206,7 +209,7 @@ class ErrorBarDataStorage(PlotDataStorage):
                     label
                 )
             )
-        entry = {"x": xdata, "y": ydata}
+        entry = {"x": xdata, "y": ydata, "ax_idx": ax_idx}
         if xerr is not None:
             entry["xerr"] = np.asarray(xerr).flatten()
         if yerr is not None:
@@ -273,16 +276,22 @@ class MapDataStorage(PlotDataStorage):
     Example CSV layout::
 
         first column: y_label, first row: x_label, data: z_label
-        z_label, x1, x2, x3
+        , x1, x2, x3
         y1, z11, z12, z13
         y2, z21, z22, z23
         y3, z31, z32, z33
+
+    Several maps can be registered (e.g. one per panel).  Each map is
+    then written as its own block, preceded by a ``map: <label>`` row and
+    separated by an empty row.  ``_data`` always holds the most recently
+    registered map.
     """
 
     def __init__(self):
         super().__init__()
+        self._maps = []
 
-    def register_data(self, xdata, ydata, zdata):
+    def register_data(self, xdata, ydata, zdata, label=None, ax_idx=None):
         """Register map grid data.
 
         Args:
@@ -290,6 +299,9 @@ class MapDataStorage(PlotDataStorage):
             ydata: 1-D array-like of y-axis values (rows).
             zdata: 2-D array-like of shape ``(len(ydata), len(xdata))``
                 containing the mapped values.
+            label: Optional name for this map, used when several maps are
+                exported.
+            ax_idx: Axis the map was drawn on (not exported).
         """
         xdata = np.asarray(xdata).flatten()
         ydata = np.asarray(ydata).flatten()
@@ -302,13 +314,34 @@ class MapDataStorage(PlotDataStorage):
                     zdata.shape, len(ydata), len(xdata)
                 )
             )
-        self._data = {"x": xdata, "y": ydata, "z": zdata}
+        if label is None:
+            label = "map_{}".format(len(self._maps) + 1)
+        self._data = {
+            "x": xdata,
+            "y": ydata,
+            "z": zdata,
+            "label": label,
+            "ax_idx": ax_idx,
+        }
+        self._maps.append(self._data)
 
     def _build_csv_data(self):
+        maps = self._maps if self._maps else ([self._data] if self._data else [])
+        if len(maps) <= 1:
+            return self._build_map_rows(maps[0]) if maps else []
         rows = []
-        xdata = self._data["x"]
-        ydata = self._data["y"]
-        zdata = self._data["z"]
+        for i, m in enumerate(maps):
+            if i > 0:
+                rows.append([])
+            rows.append(["map: {}".format(m.get("label", i + 1))])
+            rows.extend(self._build_map_rows(m))
+        return rows
+
+    def _build_map_rows(self, map_entry):
+        rows = []
+        xdata = map_entry["x"]
+        ydata = map_entry["y"]
+        zdata = map_entry["z"]
 
         x_label = self.xlabel if self.xlabel else "x"
         y_label = self.ylabel if self.ylabel else "y"
@@ -323,8 +356,7 @@ class MapDataStorage(PlotDataStorage):
             ]
         )
 
-        # Row 1: corner + x values
-        corner_label = z_label
+        # Row 1: empty corner cell + x values
         rows.append([""] + list(xdata))
 
         # Row 2+: y value + z data per row
@@ -360,9 +392,33 @@ class BarDataStorage(PlotDataStorage):
             lower: Lower (bottom) value of the bar.
             upper: Upper (top) value of the bar.
         """
+        lower_arr = np.atleast_1d(np.asarray(lower, dtype=object))
+        upper_arr = np.atleast_1d(np.asarray(upper, dtype=object))
+        if lower_arr.size > 1 or upper_arr.size > 1:
+            # several bars drawn in one call: one row per bar
+            n = max(lower_arr.size, upper_arr.size)
+            lower_arr = (
+                np.broadcast_to(lower_arr, (n,)) if lower_arr.size == 1 else lower_arr
+            )
+            upper_arr = (
+                np.broadcast_to(upper_arr, (n,)) if upper_arr.size == 1 else upper_arr
+            )
+            for i in range(n):
+                self.register_data("{}_{}".format(label, i), lower_arr[i], upper_arr[i])
+            return
         label = self._resolve_label(label)
-        self._data[label] = {"lower": lower, "upper": upper}
+        self._data[label] = {
+            "lower": self._to_scalar(lower_arr[0]),
+            "upper": self._to_scalar(upper_arr[0]),
+        }
         self._bar_order.append(label)
+
+    @staticmethod
+    def _to_scalar(value):
+        """Return a plain Python scalar for clean CSV output."""
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
 
     def _build_csv_data(self):
         rows = []
@@ -409,7 +465,7 @@ class BoxDataStorage(PlotDataStorage):
             whiskers = [5, 95]
         label = self._resolve_label(label)
         data = np.asarray(data).flatten()
-        percentiles = np.percentile(data, [whiskers[0], 25, 50, 75, whiskers[1]])
+        percentiles = np.nanpercentile(data, [whiskers[0], 25, 50, 75, whiskers[1]])
         self._data[label] = {
             "percentiles": percentiles,
             "whiskers": whiskers,

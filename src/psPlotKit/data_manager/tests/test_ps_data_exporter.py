@@ -4,7 +4,7 @@ import csv
 import numpy as np
 from psPlotKit.data_manager.ps_data_manager import PsDataManager
 from psPlotKit.data_manager.ps_data import PsData
-from psPlotKit.data_manager.ps_data_exporter import PsDataExporter, psDataExporter
+from psPlotKit.data_manager.ps_data_exporter import PsDataExporter
 
 __author__ = "Alexander V. Dudchenko"
 
@@ -784,3 +784,23 @@ class TestKeyFiltering:
 
         assert len(header_rows[1]) == 1
         assert "pump" in header_rows[1][0]
+
+
+class TestRefactorPhase3Exporter:
+    def test_first_key_keeps_all_matches(self, tmp_path):
+        dm = PsDataManager()
+        dm.add_data("d", ("cost", "LCOW"), PsData("a", "t", [1.0, 2.0]))
+        dm.add_data("d", ("opex", "LCOW"), PsData("b", "t", [3.0, 4.0]))
+        dm.add_data("d", "other", PsData("c", "t", [5.0, 6.0]))
+        exporter = PsDataExporter(dm, str(tmp_path / "out.csv"), first_key="LCOW")
+        reordered = exporter._reorder_with_first([(k[-1], v) for k, v in dm.items()])
+        keys = [k for k, _ in reordered]
+        assert keys[:2] == [("cost", "LCOW"), ("opex", "LCOW")]
+        assert len(keys) == 3
+
+    def test_scalar_data_exports(self, tmp_path):
+        dm = PsDataManager()
+        dm.add_data("d", "scalar", PsData("s", "t", 5.0))
+        exporter = PsDataExporter(dm, str(tmp_path / "out.csv"))
+        rows = exporter._build_rows([("scalar", dm[("d", "scalar")])])
+        assert rows == [[5.0]]

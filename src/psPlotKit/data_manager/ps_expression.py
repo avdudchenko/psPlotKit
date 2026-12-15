@@ -20,7 +20,6 @@ Example::
 import re
 import numpy as np
 import quantities as qs
-from collections import defaultdict
 from psPlotKit.util.logger import define_logger
 
 __author__ = "Alexander V. Dudchenko "
@@ -54,23 +53,32 @@ class ExpressionNode:
     """A node in an arithmetic expression tree.
 
     Leaf nodes hold either a data-key reference (``key``) or a numeric
-    constant (``value``).  Internal nodes store an ``op`` string and
-    ``left`` / ``right`` children.
+    constant (``value``).  Binary internal nodes store an ``op`` string and
+    ``left`` / ``right`` children.  Reduction nodes (``min`` / ``max``)
+    store their operands in ``args``.
 
     All standard arithmetic operators are overloaded so that combining
-    nodes (or a node with a number) produces a new tree.
+    nodes (or a node with a number) produces a new tree.  Element-wise
+    minimum / maximum across several expressions is built with
+    :meth:`ExpressionNode.min` / :meth:`ExpressionNode.max` (also
+    available as ``ek.min`` / ``ek.max`` on :class:`ExpressionKeys`).
     """
+
+    _REDUCTION_OPS = {"min": np.fmin, "max": np.fmax}
 
     # ------------------------------------------------------------------
     # construction helpers
     # ------------------------------------------------------------------
 
-    def __init__(self, *, key=None, value=None, op=None, left=None, right=None):
+    def __init__(
+        self, *, key=None, value=None, op=None, left=None, right=None, args=None
+    ):
         self.key = key  # str – a return_key reference (leaf)
         self.value = value  # numeric constant (leaf)
-        self.op = op  # str – one of +, -, *, /, **
+        self.op = op  # str – one of +, -, *, /, **, min, max
         self.left = left  # ExpressionNode
         self.right = right  # ExpressionNode
+        self.args = args  # list[ExpressionNode] – operands of min / max
 
     @classmethod
     def _key_node(cls, key):
@@ -86,6 +94,39 @@ class ExpressionNode:
     def _op_node(cls, op, left, right):
         """Create an internal operation node."""
         return cls(op=op, left=left, right=right)
+
+    @classmethod
+    def _reduction_node(cls, op, operands):
+        """Create a min / max node over an arbitrary number of operands."""
+        if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
+            operands = operands[0]
+        if len(operands) == 0:
+            raise ValueError("{}() requires at least one expression".format(op))
+        return cls(op=op, args=[cls._as_node(o) for o in operands])
+
+    @classmethod
+    def min(cls, *operands):
+        """Element-wise minimum across several expressions.
+
+        Accepts either a single list or multiple positional arguments::
+
+            ExpressionNode.min([ek.LCOW_a, ek.LCOW_b, ek.LCOW_c])
+            ExpressionNode.min(ek.LCOW_a, ek.LCOW_b + 0.1)
+
+        Operands may be expressions or numeric constants.  All
+        ``Quantity`` operands are converted to the units of the first
+        ``Quantity`` operand.  NaN values (e.g. infeasible points) are
+        ignored unless every operand is NaN at that point.
+        """
+        return cls._reduction_node("min", operands)
+
+    @classmethod
+    def max(cls, *operands):
+        """Element-wise maximum across several expressions.
+
+        See :meth:`min` for accepted arguments and unit / NaN handling.
+        """
+        return cls._reduction_node("max", operands)
 
     # ------------------------------------------------------------------
     # coerce plain numbers into constant nodes
@@ -139,6 +180,22 @@ class ExpressionNode:
         return ExpressionNode._op_node("*", self._const_node(-1), self)
 
     # ------------------------------------------------------------------
+    # ordering comparisons — unsupported; point users at min / max.
+    # Python's built-in min()/max() rely on these and can only return one
+    # of their inputs, so they cannot build an element-wise reduction.
+    # ------------------------------------------------------------------
+
+    def _no_ordering(self, other):
+        raise TypeError(
+            "ExpressionNode objects cannot be ordered.  For element-wise "
+            "min / max use ek.min([...]) / ek.max([...]) (or "
+            "ExpressionNode.min / ExpressionNode.max) instead of Python's "
+            "built-in min() / max()."
+        )
+
+    __lt__ = __le__ = __gt__ = __ge__ = _no_ordering
+
+    # ------------------------------------------------------------------
     # introspection
     # ------------------------------------------------------------------
 
@@ -156,6 +213,9 @@ class ExpressionNode:
             self.left._collect_keys(accum)
         if self.right is not None:
             self.right._collect_keys(accum)
+        if self.args is not None:
+            for arg in self.args:
+                arg._collect_keys(accum)
 
     # ------------------------------------------------------------------
     # evaluation
@@ -188,6 +248,10 @@ class ExpressionNode:
         # --- leaf: numeric constant ---
         if self.value is not None:
             return self.value
+
+        # --- internal: min / max reduction ---
+        if self.op in self._REDUCTION_OPS:
+            return self._evaluate_reduction(data_dict)
 
         # --- internal: operation ---
         left_val = self.left.evaluate(data_dict)
@@ -249,6 +313,43 @@ class ExpressionNode:
         else:
             raise ValueError("Unknown operator '{}'".format(self.op))
 
+    def _evaluate_reduction(self, data_dict):
+        """Evaluate a min / max node element-wise across its operands.
+
+        Quantity operands are rescaled to the units of the first Quantity
+        operand; plain numbers / arrays are assumed to already be in those
+        units (mirroring the mixed-operand handling of ``+`` / ``-``).
+        NaNs are ignored via ``np.fmin`` / ``np.fmax``.
+        """
+        values = [arg.evaluate(data_dict) for arg in self.args]
+        units = next((v.units for v in values if isinstance(v, qs.Quantity)), None)
+
+        magnitudes = []
+        for arg, val in zip(self.args, values):
+            if isinstance(val, qs.Quantity):
+                try:
+                    val = val.rescale(units)
+                except ValueError as err:
+                    raise ValueError(
+                        "{}(): cannot convert {!r} from {} to {}".format(
+                            self.op,
+                            arg,
+                            val.dimensionality.string,
+                            units.dimensionality.string,
+                        )
+                    ) from err
+                magnitudes.append(np.asarray(val.magnitude, dtype=float))
+            else:
+                magnitudes.append(np.asarray(val, dtype=float))
+
+        reduce_func = self._REDUCTION_OPS[self.op]
+        result = magnitudes[0]
+        for mag in magnitudes[1:]:
+            result = reduce_func(result, mag)
+        if units is not None:
+            return qs.Quantity(result, units)
+        return result
+
     # ------------------------------------------------------------------
     # readable representation
     # ------------------------------------------------------------------
@@ -258,6 +359,8 @@ class ExpressionNode:
             return self.key if isinstance(self.key, str) else str(self.key)
         if self.value is not None:
             return str(self.value)
+        if self.args is not None:
+            return "{}({})".format(self.op, ", ".join(repr(a) for a in self.args))
         return "({} {} {})".format(repr(self.left), self.op, repr(self.right))
 
 
@@ -304,6 +407,7 @@ class ExpressionKeys:
         self._keys = set()
         self._safe_to_original = {}  # safe_attr  → original key
         self._original_to_safe = {}  # original key → safe_attr
+        self._collided_bases = set()  # bases shared by 2+ keys (suffixed)
 
         if key_names is not None:
             for key in key_names:
@@ -327,29 +431,27 @@ class ExpressionKeys:
         self._keys.add(key)
         base = _sanitize_key_to_attr(key)
 
+        def next_free_suffix():
+            idx = 1
+            while "{}_{}".format(base, idx) in self._safe_to_original:
+                idx += 1
+            return "{}_{}".format(base, idx)
+
         # Check if the base name is already taken
-        if base in self._safe_to_original:
+        if base in self._safe_to_original and base not in self._collided_bases:
             existing_key = self._safe_to_original[base]
             # The existing key had no suffix — now we have a collision.
             # Remove the old mapping and re-add both with numeric suffixes.
             del self._safe_to_original[base]
             del self._original_to_safe[existing_key]
-            colliders = sorted([existing_key, key], key=lambda k: str(k))
-            for i, k in enumerate(colliders, 1):
-                safe = "{}_{}".format(base, i)
+            self._collided_bases.add(base)
+            for k in sorted([existing_key, key], key=lambda k: str(k)):
+                safe = next_free_suffix()
                 self._safe_to_original[safe] = k
                 self._original_to_safe[k] = safe
-        elif any(
-            self._original_to_safe.get(k, "").startswith(base + "_")
-            for k in self._keys
-            if k != key
-        ):
-            # There are already disambiguated entries for this base.
-            # Find the next available numeric suffix.
-            idx = 1
-            while "{}_{}".format(base, idx) in self._safe_to_original:
-                idx += 1
-            safe = "{}_{}".format(base, idx)
+        elif base in self._collided_bases:
+            # Base already disambiguated: take the next free suffix.
+            safe = next_free_suffix()
             self._safe_to_original[safe] = key
             self._original_to_safe[key] = safe
         else:
@@ -397,6 +499,26 @@ class ExpressionKeys:
                 "Available keys: {}".format(key, sorted(self._keys, key=str))
             )
         return ExpressionNode._key_node(key)
+
+    # ------------------------------------------------------------------
+    # min / max helpers  (ek.min([ek.a, ek.b]), ek.max(ek.a, ek.b))
+    # ------------------------------------------------------------------
+
+    def min(self, *operands):
+        """Element-wise minimum across expressions — see :meth:`ExpressionNode.min`.
+
+        A registered key literally named ``"min"`` remains accessible as
+        ``ek["min"]``.
+        """
+        return ExpressionNode.min(*operands)
+
+    def max(self, *operands):
+        """Element-wise maximum across expressions — see :meth:`ExpressionNode.max`.
+
+        A registered key literally named ``"max"`` remains accessible as
+        ``ek["max"]``.
+        """
+        return ExpressionNode.max(*operands)
 
     # ------------------------------------------------------------------
     # iteration / length

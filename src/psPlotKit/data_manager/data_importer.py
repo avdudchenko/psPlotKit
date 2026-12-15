@@ -18,10 +18,14 @@ class PsDataImport:
     def __init__(
         self,
         data_location,
-        group_keys=["outputs"],
-        data_keys=["values", "value"],
+        group_keys=None,
+        data_keys=None,
         default_return_directory=None,
     ):
+        if group_keys is None:
+            group_keys = ["outputs"]
+        if data_keys is None:
+            data_keys = ["values", "value"]
         _logger.info("data import v0.3")
         _logger.info("Importing file {}".format(data_location))
         self.default_return_directory = default_return_directory
@@ -179,7 +183,7 @@ class PsDataImport:
                                 self.file_index[d]["unique_directory"] = [ld]
                             else:
                                 self.file_index[d]["unique_directory"].append(ld)
-                            if kf not in self.global_unique_directories:
+                            if ld not in self.global_unique_directories:
                                 self.global_unique_directories.append(ld)
         _logger.info(
             "global unique directory keys: {}".format(self.global_unique_directories)
@@ -188,7 +192,9 @@ class PsDataImport:
         for d in self.directories:
             if "unique_directory" not in self.file_index[d]:
                 clean_up.append(d)
-                _logger.info("{} contains no directory, is it empty?, removing!")
+                _logger.info(
+                    "{} contains no directory, is it empty?, removing!".format(d)
+                )
             else:
                 _logger.info(
                     "{} contains unique directory {}".format(
@@ -260,6 +266,25 @@ class PsDataImport:
 
             return selected_directories
 
+    @staticmethod
+    def _directory_matches(directory, unique_labels, search_directories):
+        """Return True if *directory* matches any entry of *search_directories*.
+
+        An entry matches when it equals one of the directory's unique labels
+        (e.g. ``("erd_type", "pressure_exchanger")`` or ``"membrane_cost"``),
+        equals an element of a tuple label (e.g. ``"pressure_exchanger"``),
+        or is a string contained in the directory path.
+        """
+        labels = unique_labels if isinstance(unique_labels, list) else []
+        for sd in search_directories:
+            if sd in labels:
+                return True
+            if any(isinstance(lbl, tuple) and sd in lbl for lbl in labels):
+                return True
+            if isinstance(sd, str) and sd in directory:
+                return True
+        return False
+
     def test_if_in_directory(self, directory, directory_keys):
         if directory_keys is None:
             return True
@@ -289,20 +314,25 @@ class PsDataImport:
                 list of dicts example:
                     dict should contain:
                         'filekey': key in h5 or json file
-                        'return_key': key to use when returning data (this will replace h5key)
+                        'return_key': key to use when returning data (this will replace filekey)
                         'units': (optional) - this will convert imported units if avaialble to supplied units
                         'assign_units': (optional) - this will overwrite default units to specified unit
                         'conversion_factor': (optional) - this will apply manual conversion factor to raw data before assigning units
                             only works when user passes in 'assign_units' option.
-                data_key_list=[{'h5key':'fs.costing.LCOW',
+                        'directory': (optional) - extra directory label appended to the
+                            storage directory, e.g. (dir_1, 'cdir', return_key)
+                        'search_directories': (optional) - only import this key from
+                            directories matching one of these labels or path substrings
+                data_key_list=[{'filekey':'fs.costing.LCOW',
                                 'return_key':'LCOW'
                                 "assign_units": "USD/m**3"},
-                                {'h5key':'fs.water_recovery',
+                                {'filekey':'fs.water_recovery',
                                 'return_key':'Water recovery',
                                 'units': '%'}]
                 num_keys: (optional) - how many keys to return if more the 1 is found for similar named keys
                 exact_keys: (optional) - if exact keys should be imported
-                match_accuracy: (optional) - how accurately the keys need to match if exact_keys == False
+                match_accuracy: (optional) - minimum similarity in percent (0-100) for
+                    fuzzy key matching when exact_keys == False (default 60)
         """
 
         ts = time.time()
@@ -316,7 +346,7 @@ class PsDataImport:
             _logger.info("User did not provide data key list, importing ALL data!")
         if directories is None:
             _logger.info("No directories specified, importing all directories!")
-        elif isinstance(data_key_list, list) == False:
+        if not isinstance(data_key_list, (list, tuple)):
             raise TypeError("Data key list must be type of list")
         if PsDataManager is None:
             data_dict = {}
@@ -330,78 +360,87 @@ class PsDataImport:
         for directory in selected_directories:
             unique_labels = self.file_index[directory]["unique_directory"]
             for dkl in data_key_list:
-                tsk = time.time()
                 if isinstance(dkl, dict):
                     key = dkl["filekey"]
                     return_key = dkl["return_key"]
-                    directories = dkl.get("search_directories", None)
+                    key_search_dirs = dkl.get("search_directories", None)
                     save_directory = dkl.get("directory", None)
-                    # assert False
                     import_options = dkl
                 else:
                     key = dkl
                     return_key = None
+                    key_search_dirs = None
+                    save_directory = None
                     import_options = {}
-                if directories is None or self.test_if_in_directory(
-                    directories, unique_labels
+                if key_search_dirs is not None and not self._directory_matches(
+                    directory, unique_labels, key_search_dirs
                 ):
-                    data_keys, data_type = self._get_nearest_key(
-                        directory, key, exact_keys
+                    continue
+                data_keys, data_type = self._get_nearest_key(directory, key, exact_keys)
+                if data_keys is None:
+                    continue
+                for i, dk in enumerate(data_keys):
+                    data = self._get_data_set_auto(
+                        directory, data_type, dk, data_object_options=import_options
                     )
-                else:
-                    data_keys = None
-                if data_keys != None:
-                    for i, dk in enumerate(data_keys):
-                        t = time.time()
-                        data = self._get_data_set_auto(
-                            directory, data_type, dk, data_object_options=import_options
-                        )
-                        if data is not None:
-                            if return_key == None:
-                                return_key = dk
+                    if data is None:
+                        continue
+                    key_return = dk if return_key is None else return_key
+                    if len(data_keys) > 1:
+                        index_str = data.key_index_str
+                        if index_str is None:
+                            index_str = i
+                        _return_key = tuple([key_return, index_str])
+                    else:
+                        _return_key = key_return
+                    return_dir = self._build_return_directory(
+                        unique_labels, save_directory
+                    )
+                    data.set_label(_return_key)
 
-                            if len(data_keys) > 1:
-                                index_str = data.key_index_str
-                                if index_str == None:
-                                    index_str = i
-                                _return_key = tuple([return_key, index_str])
-                            else:
-                                _return_key = return_key
-                            return_dir = copy.copy(unique_labels)
-                            if "_auto_temp" in return_dir:
-                                return_dir.remove("_auto_temp")
-                            if self.default_return_directory is not None:
-                                idx = [self.default_return_directory]
-
-                                if isinstance(return_dir, list):
-                                    return_dir = idx + return_dir
-                                else:
-                                    return_dir = idx
-                            if len(_return_key) == 1:
-                                return_dir = idx[0]
-                            else:
-                                if isinstance(return_dir, str):
-                                    return_dir = None
-
-                            if save_directory is not None:
-                                if isinstance(return_dir, list):
-                                    return_dir.append(return_dir["directory"])
-                                elif return_dir is None:
-                                    return_dir = [save_directory]
-
-                                return_dir = tuple(return_dir)
-                            data.set_label(_return_key)
-
-                            if PsDataManager is not None:
-                                PsDataManager.add_data(return_dir, _return_key, data)
-                            else:
-                                data_dict[return_dir, _return_key] = data
+                    if PsDataManager is not None:
+                        PsDataManager.add_data(return_dir, _return_key, data)
+                    else:
+                        data_dict[return_dir, _return_key] = data
 
         _logger.info("Done importing data in {} seconds!".format(time.time() - ts))
         if PsDataManager is not None:
             return PsDataManager
         else:
             return data_dict
+
+    def _build_return_directory(self, unique_labels, save_directory=None):
+        """Build the storage directory for imported data.
+
+        Returns a tuple of directory labels, or *None* for a single-directory
+        file without a default return directory or custom directory.
+        """
+        if isinstance(unique_labels, list):
+            return_dir = [lbl for lbl in unique_labels if lbl != "_auto_temp"]
+        else:
+            # single directory file: the data is stored without a directory
+            return_dir = []
+        if self.default_return_directory is not None:
+            return_dir = [self.default_return_directory] + return_dir
+        if save_directory is not None:
+            return_dir.append(save_directory)
+        if not return_dir:
+            return None
+        return tuple(return_dir)
+
+    def close(self):
+        """Close the underlying h5 file (no-op for JSON files)."""
+        if getattr(self, "h5_mode", False) and hasattr(self.data_file, "close"):
+            try:
+                self.data_file.close()
+            except Exception:  # file may already be closed
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def get_h5_file(self, location):
         self.data_file = h5py.File(location, "r")
@@ -479,8 +518,18 @@ class PsDataImport:
                 data_object.key_index = idx
                 data_object.key_index_str = idx_str
                 return data_object
-            except RuntimeError:
+            except RuntimeError as exc:
+                _logger.warning(
+                    "Could not create data for '{}' in directory '{}': {}".format(
+                        data_key, directory, exc
+                    )
+                )
                 return None
+        _logger.warning(
+            "Data for '{}' in directory '{}' is not an array (got {}); skipping.".format(
+                data_key, directory, type(data).__name__
+            )
+        )
         return None
 
     def _get_nearest_key(self, directory, data_key, exact_key):
@@ -553,19 +602,22 @@ class PsDataImport:
         return np.array(self.raw_data_file[()])
 
     def get_feasible_idxs(self, data=None, val=None):
+        """Return a boolean feasibility mask, or *None* if unavailable.
+
+        Without *val*, the mask comes from the file's ``solve_successful``
+        dataset in the current directory.  With *val* (and *data*), points
+        whose value equals *val* are marked infeasible.
+        """
         if val is None:
             if "solve_successful" in self.raw_data_file:
-                filtered = np.array(
+                return np.array(
                     self.raw_data_file["solve_successful"]["solve_successful"][()],
                     dtype=bool,
                 )
-            else:
-                filtered = False
-        elif data is not None:
-            feasible = np.zeros(len(data), dtype=bool)
-            filtered = np.where(np.array(data) != val)
-            feasible[filtered] = True
-        return filtered
+            return None
+        if data is None:
+            raise ValueError("get_feasible_idxs requires data when val is given")
+        return np.asarray(data) != val
 
     def _get_data(self, selected_directory=None, keys=None):
         self.cur_dir = None
