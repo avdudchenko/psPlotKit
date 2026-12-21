@@ -990,7 +990,7 @@ class TestAutoLabel:
     def test_format_psdata_label_with_units(self):
         ps = _make_psdata_with_units([1], key="LCOW", units="USD/m**3", label="LCOW")
         label = FigureGenerator._format_psdata_label(ps)
-        assert label == "LCOW ($\$$/$m^3$)"
+        assert label == r"LCOW ($\$$/$m^3$)"
 
     def test_format_psdata_label_dimensionless(self):
         ps = _make_psdata_with_units(
@@ -1951,4 +1951,78 @@ class TestOutlineRegion:
 
         ax = fig.get_axis(0)
         assert len(ax.collections) >= 1
+        fig.close()
+
+
+class TestPixelOutlineAndMapEdges:
+    def _map(self):
+        fig = FigureGenerator()
+        fig.init_figure()
+        x, y = np.meshgrid([10.0, 20.0, 30.0], [1.0, 2.0, 3.0])
+        x, y = x.ravel(), y.ravel()
+        fig.plot_map(xdata=x, ydata=y, zdata=np.arange(9.0))
+        return fig, x, y
+
+    def test_pixel_outline_follows_pixel_edges(self):
+        fig, x, y = self._map()
+        region = np.zeros(9)
+        region[4] = 1  # the center pixel, spanning 0.5 to 1.5 on both axes
+        cs = fig.outline_region(x, y, region, style="pixel", pixel_upsample=10)
+        vertices = np.concatenate([p.vertices for p in cs.get_paths()])
+        assert np.allclose(vertices.min(axis=0), [0.5, 0.5], atol=0.06)
+        assert np.allclose(vertices.max(axis=0), [1.5, 1.5], atol=0.06)
+        fig.close()
+
+    def test_smooth_outline_unchanged(self):
+        fig, x, y = self._map()
+        region = np.zeros(9)
+        region[4] = 1
+        cs = fig.outline_region(x, y, region, style="smooth")
+        vertices = np.concatenate([p.vertices for p in cs.get_paths()])
+        # contour between pixel centers: halfway to the neighbors
+        assert np.allclose(vertices.min(axis=0), [0.5, 0.5])
+        assert np.allclose(vertices.max(axis=0), [1.5, 1.5])
+        # a lone pixel is a diamond: no vertex near the pixel corners
+        corners = np.array([[0.5, 0.5], [0.5, 1.5], [1.5, 0.5], [1.5, 1.5]])
+        dist = np.linalg.norm(vertices[:, None, :] - corners[None], axis=2)
+        assert dist.min() > 0.3
+        fig.close()
+
+    def test_default_style_is_pixel(self):
+        fig, x, y = self._map()
+        region = np.zeros(9)
+        region[4] = 1
+        default = fig.outline_region(x, y, region)
+        pixel = fig.outline_region(x, y, region, style="pixel")
+        v_default = np.concatenate([p.vertices for p in default.get_paths()])
+        v_pixel = np.concatenate([p.vertices for p in pixel.get_paths()])
+        np.testing.assert_allclose(v_default, v_pixel)
+        # pixel outline reaches (almost) into the pixel corners
+        corners = np.array([[0.5, 0.5], [0.5, 1.5], [1.5, 0.5], [1.5, 1.5]])
+        dist = np.linalg.norm(v_default[:, None, :] - corners[None], axis=2)
+        assert dist.min(axis=0).max() < 0.05
+        fig.close()
+
+    def test_bad_style_raises(self):
+        fig, x, y = self._map()
+        with pytest.raises(ValueError):
+            fig.outline_region(x, y, np.zeros(9), style="other")
+        fig.close()
+
+    def test_map_edges_ticks_puts_limits_on_end_ticks(self):
+        fig, x, y = self._map()
+        fig.set_axis_ticklabels(
+            xticklabels=[10, 20, 30], yticklabels=[1, 2, 3], map_edges="ticks"
+        )
+        ax = fig.get_axis(0)
+        assert np.allclose(ax.get_xlim(), [0, 2])
+        assert np.allclose(ax.get_ylim(), [0, 2])
+        fig.close()
+
+    def test_map_edges_cells_default(self):
+        fig, x, y = self._map()
+        fig.set_axis_ticklabels(xticklabels=[10, 20, 30], yticklabels=[1, 2, 3])
+        ax = fig.get_axis(0)
+        assert np.allclose(ax.get_xlim(), [-0.5, 2.5])
+        assert np.allclose(ax.get_ylim(), [-0.5, 2.5])
         fig.close()

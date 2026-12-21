@@ -153,7 +153,10 @@ dm.normalize_data(
 )
 ```
 
-Results are stored under `(..., "normalized_data", key)`.
+Results are stored under `(..., "normalized_data", key)`. Only datasets whose
+data key is `key` are normalized. A directory with the same name, such as a
+`membrane_cost` sweep directory, does not pull in the other data in it.
+Existing `normalized_data` entries are skipped, so calling it again is safe.
 
 ## Evaluating Custom Functions
 

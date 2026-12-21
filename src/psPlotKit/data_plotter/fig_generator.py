@@ -1890,6 +1890,8 @@ class FigureGenerator:
         fill=False,
         hatch=None,
         threshold=1,
+        style="pixel",
+        pixel_upsample=20,
         **kwargs,
     ):
         """Outline a region on top of a ``plot_map`` using a binary mask.
@@ -1914,6 +1916,12 @@ class FigureGenerator:
             hatch: Hatch pattern string. When set, the region is filled with
                 the hatch pattern in ``color``, regardless of ``fill``.
             threshold: Value in ``zdata`` that marks the region boundary.
+            style: ``"smooth"`` contours between pixel centers, so the
+                boundary cuts corners diagonally and a lone pixel becomes a
+                small diamond. ``"pixel"`` follows the pixel edges of the map,
+                so the outline and hatch match the cells of ``plot_map``.
+            pixel_upsample: Subdivisions per pixel used by ``style="pixel"``;
+                corners are rounded off by half a subdivision.
             **kwargs: Additional keyword arguments forwarded to
                 ``Axes.contour`` / ``Axes.contourf``.
 
@@ -1930,8 +1938,18 @@ class FigureGenerator:
         # build_map_data propagates None/NaN through the grid.
         mask = np.where(np.isnan(map_data), 0, np.where(map_data == threshold, 1, 0))
 
-        x = np.arange(map_data.shape[1])
-        y = np.arange(map_data.shape[0])
+        if style == "pixel":
+            # contour a finely subdivided copy of the mask: the 0.5 level then
+            # runs along the pixel edges (pixel i spans i - 0.5 to i + 0.5)
+            k = int(pixel_upsample)
+            mask = np.kron(mask, np.ones((k, k)))
+            x = -0.5 + (np.arange(mask.shape[1]) + 0.5) / k
+            y = -0.5 + (np.arange(mask.shape[0]) + 0.5) / k
+        elif style == "smooth":
+            x = np.arange(map_data.shape[1])
+            y = np.arange(map_data.shape[0])
+        else:
+            raise ValueError(f"style must be 'smooth' or 'pixel', not {style!r}")
         xx, yy = np.meshgrid(x, y)
 
         ax = self.get_axis(ax_idx)
@@ -2074,6 +2092,7 @@ class FigureGenerator:
         yscale="interp",
         xticklabel_colors=None,
         yticklabel_colors=None,
+        map_edges="cells",
         **kwargs,
     ):
         """Set custom tick labels and positions for map or categorical axes.
@@ -2101,7 +2120,14 @@ class FigureGenerator:
             yticklabel_colors: Optional dict mapping y tick label text to a
                 matplotlib color string. Matching tick labels are colored
                 individually; unmatched labels keep the default color.
+            map_edges: Map axis limits (map mode only). ``"cells"`` shows the
+                whole first and last cell (limits half a cell past the end
+                ticks); ``"ticks"`` puts the limits exactly on the first and
+                last tick, so the end ticks sit on the axes edges and the edge
+                cells show as half cells.
         """
+        if map_edges not in ("cells", "ticks"):
+            raise ValueError(f"map_edges must be 'cells' or 'ticks', not {map_edges!r}")
         if xticklabels is not None:
             if rotate == False:
                 angle = 0
@@ -2125,7 +2151,10 @@ class FigureGenerator:
                     offset_y = 0.5
 
                 ticks = self.map_func_x(xticklabels)
-                self.get_axis(ax_idx).set_xlim(offset_x, ticks[-1] + offset_y)
+                if map_edges == "ticks":
+                    self.get_axis(ax_idx).set_xlim(ticks[0], ticks[-1])
+                else:
+                    self.get_axis(ax_idx).set_xlim(offset_x, ticks[-1] + offset_y)
                 self.get_axis(ax_idx).set_xticks(ticks)
                 if xscale == "log":
                     minor_ticks = self.gen_minor_ticks(xticklabels)
@@ -2178,9 +2207,12 @@ class FigureGenerator:
                 ydata = self.data_storage._data["y"]
                 self.map_func_y = self.gen_map_function(ydata, yscale)
                 ticks = self.map_func_y(yticklabels)
-                self.get_axis(ax_idx).set_ylim(
-                    offset_x + ticks[0], ticks[-1] + offset_y
-                )
+                if map_edges == "ticks":
+                    self.get_axis(ax_idx).set_ylim(ticks[0], ticks[-1])
+                else:
+                    self.get_axis(ax_idx).set_ylim(
+                        offset_x + ticks[0], ticks[-1] + offset_y
+                    )
                 self.get_axis(ax_idx).set_yticks(ticks)
                 if yscale == "log":
                     minor_ticks = self.gen_minor_ticks(yticklabels)

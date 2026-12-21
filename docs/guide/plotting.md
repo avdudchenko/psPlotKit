@@ -89,9 +89,13 @@ bp.plot_tornado_plot(
 - `label`: the bar's label.
 - `position`: the bar's row.
 - `max_delta`: the ± parameter change (in normalized units) at which the
-  output is read. Set it explicitly. Without it the bar uses the smaller of
-  the two sweep extents, and for a symmetric sweep it shows the parameter's
-  range instead of the output change.
+  output is read. Without it the output is read at ± the smaller of the two
+  sweep extents, so a −10 % to +30 % sweep is compared at ±10 %.
+
+Each name in `ydata` selects the datasets whose data key is exactly that name.
+Names are not matched as substrings, so `"cost"` does not pick up
+`"membrane_cost"`. An index-label entry that names the data key takes
+precedence over one that names a directory label.
 
 ### Breakdown Plots
 
@@ -256,7 +260,12 @@ fig.plot_contour(ax, z, levels=[0.5, 1.0], colors="black")
   - `text=True` writes each cell's value on the map.
   - `digitize_levels` and `digitize_colors` give discrete color bands.
 - `outline_region` traces the boundary of the cells equal to `threshold`.
-  `fill=True` fills the region, and `hatch` hatches it.
+  `fill=True` fills the region, and `hatch` hatches it. The default
+  `style="pixel"` follows the cell edges of the map, so the outline lines up
+  with the cells. `style="smooth"` contours between cell centers instead,
+  which cuts corners diagonally (a single cell becomes a diamond).
+- `set_axis_ticklabels(map_edges="ticks")` puts the axis limits on the first
+  and last tick. The default, `"cells"`, shows the whole edge cells.
 - `plot_contour` / `plot_contourf` work in map cell coordinates (column/row
   index). Use them on top of `plot_map`.
 
